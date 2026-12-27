@@ -4,6 +4,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import com.maxrave.data.dataStore.SecretBox
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -179,7 +180,7 @@ internal class SyncPrefs(
         var next = _state.value
         store.edit { prefs ->
             next = transform(decode(prefs[KEY]))
-            prefs[KEY] = json.encodeToString(SyncPrefsState.serializer(), next)
+            prefs[KEY] = SecretBox.seal(json.encodeToString(SyncPrefsState.serializer(), next))
         }
         _state.value = next
         return next
@@ -190,9 +191,11 @@ internal class SyncPrefs(
         current().deviceId ?: update { if (it.deviceId != null) it else it.copy(deviceId = newSyncId()) }.deviceId!!
 
     private fun decode(raw: String?): SyncPrefsState =
-        raw?.let {
-            runCatching { json.decodeFromString(SyncPrefsState.serializer(), it) }
-                .onFailure { e -> Logger.e(TAG, "library_sync state unreadable, starting unpaired", e) }
+        raw?.let { stored ->
+            runCatching {
+                val plain = SecretBox.open(stored)
+                if (plain.isBlank()) null else json.decodeFromString(SyncPrefsState.serializer(), plain)
+            }.onFailure { e -> Logger.e(TAG, "library_sync state unreadable, starting unpaired", e) }
                 .getOrNull()
         } ?: SyncPrefsState()
 

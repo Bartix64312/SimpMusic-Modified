@@ -48,6 +48,26 @@ private const val HANDOFF_PORT = 48522
 private const val HANDOFF_GROUP = "239.255.48.22"
 private const val PROBE_MAGIC = "SMPLAY1?"
 private const val REPLY_MAGIC = "SMPLAY1!"
+private const val MAX_LAN_BODY_CHARS = 16 * 1024
+private const val RATE_LIMIT_WINDOW_MS = 10_000L
+private const val RATE_LIMIT_MAX_REQUESTS = 30
+private val VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,20}$")
+
+private fun isPrivateOrLoopbackAddr(addr: InetAddress?): Boolean {
+    if (addr == null) return false
+    if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
+    val b = addr.address
+    // RFC 6598 Tailscale CGNAT range: 100.64.0.0/10
+    if (b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64) return true
+    // IPv6 ULA: fc00::/7
+    if (b.size == 16 && (b[0].toInt() and 0xFE) == 0xFC) return true
+    return false
+}
+
+private fun sanitizeThumbUrl(raw: String): String {
+    val trimmed = raw.trim().take(512)
+    return if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) trimmed else ""
+}
 
 private val lanJson = Json { ignoreUnknownKeys = true }
 
@@ -90,6 +110,25 @@ private object LanHandoffJvmRuntime {
     private var deviceId: String = ""
     private var deviceName: String = ""
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val rateBuckets = ConcurrentHashMap<String, ArrayDeque<Long>>()
+
+    private fun checkLanPostAllowed(ex: HttpExchange): Int? {
+        val addr = ex.remoteAddress?.address
+        if (!isPrivateOrLoopbackAddr(addr)) return 403
+        // Real SimpMusic apps never send a browser Origin header; reject browser CSRF attempts.
+        if (!ex.requestHeaders.getFirst("Origin").isNullOrBlank()) return 403
+        val key = addr?.hostAddress.orEmpty()
+        val now = System.currentTimeMillis()
+        val bucket = rateBuckets.computeIfAbsent(key) { ArrayDeque() }
+        synchronized(bucket) {
+            while (bucket.isNotEmpty() && now - bucket.first() > RATE_LIMIT_WINDOW_MS) {
+                bucket.removeFirst()
+            }
+            if (bucket.size >= RATE_LIMIT_MAX_REQUESTS) return 429
+            bucket.addLast(now)
+        }
+        return null
+    }
 
     @Synchronized
     fun ensureStarted(
@@ -193,6 +232,10 @@ private object LanHandoffJvmRuntime {
                 }
             listeningPort = server.address.port
             server.createContext("/ping") { ex ->
+                if (!isPrivateOrLoopbackAddr(ex.remoteAddress?.address)) {
+                    respondJson(ex, 403, """{"ok":false,"error":"LAN only"}""")
+                    return@createContext
+                }
                 if (ex.requestMethod.equals("GET", ignoreCase = true)) {
                     respondJson(ex, 200, statusJson(includeOk = true))
                 } else {
@@ -204,13 +247,21 @@ private object LanHandoffJvmRuntime {
                     respondJson(ex, 405, """{"ok":false,"error":"Method not allowed"}""")
                     return@createContext
                 }
+                checkLanPostAllowed(ex)?.let { code ->
+                    respondJson(ex, code, """{"ok":false,"error":"Rejected"}""")
+                    return@createContext
+                }
                 try {
                     val body = ex.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    if (body.length > MAX_LAN_BODY_CHARS) {
+                        respondJson(ex, 413, """{"ok":false,"error":"Payload too large"}""")
+                        return@createContext
+                    }
                     val obj = lanJson.parseToJsonElement(body).jsonObject
                     val videoId = obj["videoId"]?.jsonPrimitive?.content?.trim().orEmpty()
                     val positionMs = (obj["positionMs"]?.jsonPrimitive?.longOrNull ?: 0L).coerceAtLeast(0L)
-                    if (videoId.isBlank()) {
-                        respondJson(ex, 400, """{"ok":false,"error":"Missing videoId"}""")
+                    if (!VIDEO_ID_REGEX.matches(videoId)) {
+                        respondJson(ex, 400, """{"ok":false,"error":"Invalid videoId"}""")
                         return@createContext
                     }
                     val playCallback = onPlayVideoRef
@@ -233,16 +284,24 @@ private object LanHandoffJvmRuntime {
                     respondJson(ex, 405, """{"ok":false,"error":"Method not allowed"}""")
                     return@createContext
                 }
+                checkLanPostAllowed(ex)?.let { code ->
+                    respondJson(ex, code, """{"ok":false,"error":"Rejected"}""")
+                    return@createContext
+                }
                 try {
                     val body = ex.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    if (body.length > MAX_LAN_BODY_CHARS) {
+                        respondJson(ex, 413, """{"ok":false,"error":"Payload too large"}""")
+                        return@createContext
+                    }
                     val obj = lanJson.parseToJsonElement(body).jsonObject
                     val videoId = obj["videoId"]?.jsonPrimitive?.content?.trim().orEmpty()
-                    val title = obj.optString("title").trim()
-                    val artist = obj.optString("artist").trim()
-                    val thumbnail = obj.optString("thumbnail").trim()
-                    val durationSeconds = (obj["durationSeconds"]?.jsonPrimitive?.longOrNull ?: 0L).toInt().coerceAtLeast(0)
-                    if (videoId.isBlank()) {
-                        respondJson(ex, 400, """{"ok":false,"error":"Missing videoId"}""")
+                    val title = obj.optString("title").trim().take(256)
+                    val artist = obj.optString("artist").trim().take(256)
+                    val thumbnail = sanitizeThumbUrl(obj.optString("thumbnail"))
+                    val durationSeconds = (obj["durationSeconds"]?.jsonPrimitive?.longOrNull ?: 0L).toInt().coerceIn(0, 86_400)
+                    if (!VIDEO_ID_REGEX.matches(videoId)) {
+                        respondJson(ex, 400, """{"ok":false,"error":"Invalid videoId"}""")
                         return@createContext
                     }
                     val queueCallback = onQueueTrackRef
@@ -265,8 +324,16 @@ private object LanHandoffJvmRuntime {
                     respondJson(ex, 405, """{"ok":false,"error":"Method not allowed"}""")
                     return@createContext
                 }
+                checkLanPostAllowed(ex)?.let { code ->
+                    respondJson(ex, code, """{"ok":false,"error":"Rejected"}""")
+                    return@createContext
+                }
                 try {
                     val body = ex.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    if (body.length > MAX_LAN_BODY_CHARS) {
+                        respondJson(ex, 413, """{"ok":false,"error":"Payload too large"}""")
+                        return@createContext
+                    }
                     val obj = lanJson.parseToJsonElement(body).jsonObject
                     val action = obj["action"]?.jsonPrimitive?.content?.trim()?.uppercase().orEmpty()
                     val handler = mediaHandlerRef

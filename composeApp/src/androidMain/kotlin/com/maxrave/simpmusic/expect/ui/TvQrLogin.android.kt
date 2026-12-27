@@ -100,6 +100,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.URLDecoder
 import java.security.GeneralSecurityException
+import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -788,6 +789,12 @@ private class TvQrLoginServer {
     @Volatile
     private var completed: Boolean = false
 
+    @Volatile
+    private var failedAttempts: Int = 0
+
+    @Volatile
+    private var lockedUntilMs: Long = 0L
+
     fun rotateCredentials(): SessionCredentials {
         val token = generateShortToken(random)
         val key = ByteArray(LOGIN_SYNC_KEY_BYTES).also(random::nextBytes)
@@ -796,6 +803,8 @@ private class TvQrLoginServer {
         currentKey = key
         currentKeyBase64 = b64
         completed = false
+        failedAttempts = 0
+        lockedUntilMs = 0L
         return SessionCredentials(token, b64)
     }
 
@@ -900,21 +909,17 @@ private class TvQrLoginServer {
                     }
                 }
 
-                // === Phone browser fallback endpoints ===
+                // === Phone browser fallback endpoints (same-origin only — no wildcard CORS) ===
                 get("/ping") {
-                    call.addCorsHeaders()
+                    call.addSecurityHeaders()
                     call.respondText(
-                        """{"ok":true,"completed":$completed}""",
+                        JSONObject().put("ok", true).put("completed", completed).toString(),
                         ContentType.Application.Json,
                         HttpStatusCode.OK,
                     )
                 }
-                options("/submit") {
-                    call.addCorsHeaders()
-                    call.respondText("", ContentType.Text.Plain, HttpStatusCode.NoContent)
-                }
                 get("/") {
-                    call.addCorsHeaders()
+                    call.addSecurityHeaders()
                     val lang = call.request.queryParameters["lang"].orEmpty().ifBlank { "pl" }
                     call.respondText(
                         text = buildLoginPageHtml(prefillToken = call.request.queryParameters["token"].orEmpty(), lang = lang),
@@ -922,7 +927,7 @@ private class TvQrLoginServer {
                     )
                 }
                 get("/login") {
-                    call.addCorsHeaders()
+                    call.addSecurityHeaders()
                     val lang = call.request.queryParameters["lang"].orEmpty().ifBlank { "pl" }
                     call.respondText(
                         text = buildLoginPageHtml(prefillToken = call.request.queryParameters["token"].orEmpty(), lang = lang),
@@ -930,12 +935,21 @@ private class TvQrLoginServer {
                     )
                 }
                 post("/submit") {
-                    call.addCorsHeaders()
+                    call.addSecurityHeaders()
                     try {
                         Logger.i(TAG, "POST /submit received from browser")
+                        val now = System.currentTimeMillis()
+                        if (now < lockedUntilMs) {
+                            call.respondText(
+                                JSONObject().put("ok", false).put("error", "Zbyt wiele błędnych prób. Odczekaj minutę lub wygeneruj nowy kod na TV.").toString(),
+                                ContentType.Application.Json,
+                                HttpStatusCode.TooManyRequests,
+                            )
+                            return@post
+                        }
                         if (completed) {
                             call.respondText(
-                                """{"ok":false,"error":"Sesja już została zakończona. Otwórz ekran logowania na TV ponownie."}""",
+                                JSONObject().put("ok", false).put("error", "Sesja już została zakończona. Otwórz ekran logowania na TV ponownie.").toString(),
                                 ContentType.Application.Json,
                                 HttpStatusCode.Gone,
                             )
@@ -951,7 +965,7 @@ private class TvQrLoginServer {
                                     runCatching { JSONObject(body) }.getOrNull()
                                         ?: run {
                                             call.respondText(
-                                                """{"ok":false,"error":"Nieprawidłowe żądanie JSON."}""",
+                                                JSONObject().put("ok", false).put("error", "Nieprawidłowe żądanie JSON.").toString(),
                                                 ContentType.Application.Json,
                                                 HttpStatusCode.BadRequest,
                                             )
@@ -963,30 +977,34 @@ private class TvQrLoginServer {
                                     json.optString("spotifySpDc").trim(),
                                 )
                             }
-                        if (providedToken != currentToken) {
+                        if (!MessageDigest.isEqual(providedToken.encodeToByteArray(), currentToken.encodeToByteArray())) {
+                            failedAttempts++
+                            if (failedAttempts >= 5) {
+                                lockedUntilMs = System.currentTimeMillis() + 60_000L
+                                failedAttempts = 0
+                            }
                             Logger.w(TAG, "Rejected /submit: token mismatch")
                             call.respondText(
-                                """{"ok":false,"error":"Nieprawidłowy kod parowania. Sprawdź aktualny kod na ekranie TV."}""",
+                                JSONObject().put("ok", false).put("error", "Nieprawidłowy kod parowania. Sprawdź aktualny kod na ekranie TV.").toString(),
                                 ContentType.Application.Json,
                                 HttpStatusCode.Forbidden,
                             )
                             return@post
                         }
+                        failedAttempts = 0
                         val (ok, message, saved) = onBrowserSubmitted(ytCookie, spotifySpDc)
                         if (ok) {
                             completed = true
                             Logger.i(TAG, "Browser QR login succeeded: $saved")
-                            val escaped = message.replace("\\", "\\\\").replace("\"", "\\\"")
                             call.respondText(
-                                """{"ok":true,"message":"$escaped","services":${JSONArray(saved)}}""",
+                                JSONObject().put("ok", true).put("message", message).put("services", JSONArray(saved)).toString(),
                                 ContentType.Application.Json,
                                 HttpStatusCode.OK,
                             )
                         } else {
                             Logger.w(TAG, "Browser QR login rejected: $message")
-                            val escaped = message.replace("\\", "\\\\").replace("\"", "\\\"")
                             call.respondText(
-                                """{"ok":false,"error":"$escaped"}""",
+                                JSONObject().put("ok", false).put("error", message).toString(),
                                 ContentType.Application.Json,
                                 HttpStatusCode.BadRequest,
                             )
@@ -995,9 +1013,8 @@ private class TvQrLoginServer {
                         throw e
                     } catch (e: Throwable) {
                         Logger.e(TAG, "Error handling POST /submit", e)
-                        val escaped = (e.message ?: "Błąd wewnętrzny serwera TV").replace("\\", "\\\\").replace("\"", "\\\"")
                         call.respondText(
-                            """{"ok":false,"error":"$escaped"}""",
+                            JSONObject().put("ok", false).put("error", e.message ?: "Błąd wewnętrzny serwera TV").toString(),
                             ContentType.Application.Json,
                             HttpStatusCode.InternalServerError,
                         )
@@ -1049,11 +1066,10 @@ private fun openAesGcm(
     }
 }
 
-private fun ApplicationCall.addCorsHeaders() {
-    response.header(HttpHeaders.AccessControlAllowOrigin, "*")
-    response.header(HttpHeaders.AccessControlAllowMethods, "${HttpMethod.Get.value}, ${HttpMethod.Post.value}, ${HttpMethod.Options.value}")
-    response.header(HttpHeaders.AccessControlAllowHeaders, HttpHeaders.ContentType)
+private fun ApplicationCall.addSecurityHeaders() {
     response.header(HttpHeaders.CacheControl, "no-store")
+    response.header("X-Content-Type-Options", "nosniff")
+    response.header("X-Frame-Options", "DENY")
 }
 
 private fun parseFormBody(body: String): Triple<String, String, String> {

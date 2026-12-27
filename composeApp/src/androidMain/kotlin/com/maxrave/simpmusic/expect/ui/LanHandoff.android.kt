@@ -53,6 +53,28 @@ private const val HANDOFF_PORT = 48522
 private const val HANDOFF_GROUP = "239.255.48.22"
 private const val PROBE_MAGIC = "SMPLAY1?"
 private const val REPLY_MAGIC = "SMPLAY1!"
+private const val MAX_LAN_BODY_CHARS = 16 * 1024
+private const val RATE_LIMIT_WINDOW_MS = 10_000L
+private const val RATE_LIMIT_MAX_REQUESTS = 30
+private val VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,20}$")
+
+private fun isPrivateOrLoopbackHost(host: String?): Boolean {
+    val clean = host?.trim()?.substringBefore('%').orEmpty()
+    if (clean.isEmpty()) return false
+    val addr = runCatching { InetAddress.getByName(clean) }.getOrNull() ?: return false
+    if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
+    val b = addr.address
+    // RFC 6598 Tailscale CGNAT range: 100.64.0.0/10
+    if (b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64) return true
+    // IPv6 ULA: fc00::/7
+    if (b.size == 16 && (b[0].toInt() and 0xFE) == 0xFC) return true
+    return false
+}
+
+private fun sanitizeThumbUrl(raw: String): String {
+    val trimmed = raw.trim().take(512)
+    return if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) trimmed else ""
+}
 
 private object LanHandoffRuntime {
     @Volatile
@@ -96,6 +118,24 @@ private object LanHandoffRuntime {
     private var deviceName: String = ""
     private var deviceKind: String = "phone"
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val rateBuckets = ConcurrentHashMap<String, ArrayDeque<Long>>()
+
+    private fun checkLanPostAllowed(remoteHost: String?, originHeader: String?): HttpStatusCode? {
+        if (!isPrivateOrLoopbackHost(remoteHost)) return HttpStatusCode.Forbidden
+        // Real SimpMusic apps never send a browser Origin header; reject browser CSRF attempts.
+        if (!originHeader.isNullOrBlank()) return HttpStatusCode.Forbidden
+        val key = remoteHost.orEmpty()
+        val now = System.currentTimeMillis()
+        val bucket = rateBuckets.computeIfAbsent(key) { ArrayDeque() }
+        synchronized(bucket) {
+            while (bucket.isNotEmpty() && now - bucket.first() > RATE_LIMIT_WINDOW_MS) {
+                bucket.removeFirst()
+            }
+            if (bucket.size >= RATE_LIMIT_MAX_REQUESTS) return HttpStatusCode.TooManyRequests
+            bucket.addLast(now)
+        }
+        return null
+    }
 
     @Synchronized
     fun ensureStarted(
@@ -190,15 +230,29 @@ private object LanHandoffRuntime {
         embeddedServer(CIO, port = port, host = "0.0.0.0") {
             routing {
                 get("/ping") {
+                    if (!isPrivateOrLoopbackHost(call.request.local.remoteAddress)) {
+                        call.respondText("""{"ok":false,"error":"LAN only"}""", ContentType.Application.Json, HttpStatusCode.Forbidden)
+                        return@get
+                    }
                     call.respondText(statusJson(includeOk = true).toString(), ContentType.Application.Json, HttpStatusCode.OK)
                 }
                 post("/v1/play") {
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"])
+                    if (denied != null) {
+                        call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
+                        return@post
+                    }
                     try {
-                        val json = JSONObject(call.receiveText())
+                        val raw = call.receiveText()
+                        if (raw.length > MAX_LAN_BODY_CHARS) {
+                            call.respondText("""{"ok":false,"error":"Payload too large"}""", ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
+                            return@post
+                        }
+                        val json = JSONObject(raw)
                         val videoId = json.optString("videoId").trim()
                         val positionMs = json.optLong("positionMs", 0L).coerceAtLeast(0L)
-                        if (videoId.isBlank()) {
-                            call.respondText("""{"ok":false,"error":"Missing videoId"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
+                        if (!VIDEO_ID_REGEX.matches(videoId)) {
+                            call.respondText("""{"ok":false,"error":"Invalid videoId"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
                             return@post
                         }
                         val playCallback = onPlayVideoRef
@@ -236,15 +290,25 @@ private object LanHandoffRuntime {
                     }
                 }
                 post("/v1/queue") {
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"])
+                    if (denied != null) {
+                        call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
+                        return@post
+                    }
                     try {
-                        val json = JSONObject(call.receiveText())
+                        val raw = call.receiveText()
+                        if (raw.length > MAX_LAN_BODY_CHARS) {
+                            call.respondText("""{"ok":false,"error":"Payload too large"}""", ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
+                            return@post
+                        }
+                        val json = JSONObject(raw)
                         val videoId = json.optString("videoId").trim()
-                        val title = json.optString("title").trim()
-                        val artist = json.optString("artist").trim()
-                        val thumbnail = json.optString("thumbnail").trim()
-                        val durationSeconds = json.optInt("durationSeconds", 0).coerceAtLeast(0)
-                        if (videoId.isBlank()) {
-                            call.respondText("""{"ok":false,"error":"Missing videoId"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
+                        val title = json.optString("title").trim().take(256)
+                        val artist = json.optString("artist").trim().take(256)
+                        val thumbnail = sanitizeThumbUrl(json.optString("thumbnail"))
+                        val durationSeconds = json.optInt("durationSeconds", 0).coerceIn(0, 86_400)
+                        if (!VIDEO_ID_REGEX.matches(videoId)) {
+                            call.respondText("""{"ok":false,"error":"Invalid videoId"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
                             return@post
                         }
                         val queueCallback = onQueueTrackRef
@@ -263,8 +327,18 @@ private object LanHandoffRuntime {
                     }
                 }
                 post("/v1/control") {
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"])
+                    if (denied != null) {
+                        call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
+                        return@post
+                    }
                     try {
-                        val json = JSONObject(call.receiveText())
+                        val raw = call.receiveText()
+                        if (raw.length > MAX_LAN_BODY_CHARS) {
+                            call.respondText("""{"ok":false,"error":"Payload too large"}""", ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
+                            return@post
+                        }
+                        val json = JSONObject(raw)
                         val action = json.optString("action").trim().uppercase()
                         val handler = mediaHandlerRef
                         if (handler == null) {

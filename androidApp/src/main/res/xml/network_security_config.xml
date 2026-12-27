@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
+    <!-- Cleartext HTTP stays enabled only because LAN features (Library Sync :48517,
+         LanHandoff :48522, and TV QR browser fallback :48520) connect to dynamic RFC-1918
+         IPs, and Android's XML config does not support CIDR ranges. All external API calls
+         and image URLs in app code use HTTPS. -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />

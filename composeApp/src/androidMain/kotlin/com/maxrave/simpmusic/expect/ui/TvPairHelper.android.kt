@@ -69,6 +69,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.security.MessageDigest
 import java.security.SecureRandom
 
 private const val TAG = "TvPairHelper"
@@ -120,34 +121,44 @@ internal fun TvLibraryPairContent(
         val rand = SecureRandom()
         val code = buildString(6) { repeat(6) { append(PAIR_ALPHABET[rand.nextInt(PAIR_ALPHABET.length)]) } }
         token = code
+        var failedAttempts = 0
+        var lockedUntilMs = 0L
 
         fun createServer(targetPort: Int): EmbeddedServer<*, *> =
             embeddedServer(CIO, port = targetPort, host = "0.0.0.0") {
                 routing {
                     get("/ping") {
-                        call.response.header(HttpHeaders.AccessControlAllowOrigin, "*")
+                        call.response.header(HttpHeaders.CacheControl, "no-store")
+                        call.response.header("X-Content-Type-Options", "nosniff")
                         call.respondText("""{"ok":true}""", ContentType.Application.Json)
-                    }
-                    options("/pair") {
-                        call.response.header(HttpHeaders.AccessControlAllowOrigin, "*")
-                        call.response.header(HttpHeaders.AccessControlAllowMethods, "${HttpMethod.Post.value}, ${HttpMethod.Options.value}")
-                        call.response.header(HttpHeaders.AccessControlAllowHeaders, HttpHeaders.ContentType)
-                        call.respondText("", ContentType.Text.Plain, HttpStatusCode.NoContent)
                     }
                     get("/") {
                         call.response.header(HttpHeaders.CacheControl, "no-store")
+                        call.response.header("X-Content-Type-Options", "nosniff")
+                        call.response.header("X-Frame-Options", "DENY")
                         call.respondText(buildPairHtml(code), ContentType.Text.Html.withParameter("charset", "utf-8"))
                     }
                     post("/pair") {
-                        call.response.header(HttpHeaders.AccessControlAllowOrigin, "*")
+                        call.response.header(HttpHeaders.CacheControl, "no-store")
+                        call.response.header("X-Content-Type-Options", "nosniff")
                         try {
+                            if (System.currentTimeMillis() < lockedUntilMs) {
+                                call.respondText("""{"ok":false,"error":"Too many attempts. Wait 60 seconds."}""", ContentType.Application.Json, HttpStatusCode.TooManyRequests)
+                                return@post
+                            }
                             val json = JSONObject(call.receiveText())
                             val invite = json.optString("invite").trim()
                             val providedToken = json.optString("token").trim().uppercase()
-                            if (providedToken != code) {
+                            if (!MessageDigest.isEqual(providedToken.encodeToByteArray(), code.encodeToByteArray())) {
+                                failedAttempts++
+                                if (failedAttempts >= 5) {
+                                    lockedUntilMs = System.currentTimeMillis() + 60_000L
+                                    failedAttempts = 0
+                                }
                                 call.respondText("""{"ok":false,"error":"Invalid pairing code."}""", ContentType.Application.Json, HttpStatusCode.Forbidden)
                                 return@post
                             }
+                            failedAttempts = 0
                             if (invite.isBlank()) {
                                 call.respondText("""{"ok":false,"error":"Empty invite payload."}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
                                 return@post

@@ -210,7 +210,7 @@ internal class DataStoreManagerImpl(
 
     override val cookie: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[COOKIE] ?: ""
+            SecretBox.open(preferences[COOKIE] ?: "")
         }
 
     override val pageId: Flow<String> =
@@ -230,7 +230,7 @@ internal class DataStoreManagerImpl(
     ) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                settings[COOKIE] = cookie
+                settings[COOKIE] = SecretBox.seal(cookie)
                 settings[PAGE_ID] = pageId ?: ""
                 settings[AUTH_USER] = authUser
             }
@@ -588,13 +588,13 @@ internal class DataStoreManagerImpl(
 
     override val spdc =
         settingsDataStore.data.map { preferences ->
-            preferences[SPDC] ?: ""
+            SecretBox.open(preferences[SPDC] ?: "")
         }
 
     override suspend fun setSpdc(spdc: String) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                settings[SPDC] = spdc
+                settings[SPDC] = SecretBox.seal(spdc)
             }
         }
         // Every Spotify sign-in and sign-out path writes through here; the value itself never goes out.
@@ -913,13 +913,13 @@ internal class DataStoreManagerImpl(
 
     override val spotifyPersonalToken: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[SPOTIFY_PERSONAL_TOKEN] ?: ""
+            SecretBox.open(preferences[SPOTIFY_PERSONAL_TOKEN] ?: "")
         }
 
     override suspend fun setSpotifyPersonalToken(token: String) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                settings[SPOTIFY_PERSONAL_TOKEN] = token
+                settings[SPOTIFY_PERSONAL_TOKEN] = SecretBox.seal(token)
             }
         }
     }
@@ -1350,14 +1350,14 @@ internal class DataStoreManagerImpl(
     override suspend fun setAIApiKey(apiKey: String) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                settings[AI_API_KEY] = apiKey
+                settings[AI_API_KEY] = SecretBox.seal(apiKey)
             }
         }
     }
 
     override val aiApiKey: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[AI_API_KEY] ?: ""
+            SecretBox.open(preferences[AI_API_KEY] ?: "")
         }
 
     override val useAITranslation: Flow<String> =
@@ -1701,13 +1701,13 @@ internal class DataStoreManagerImpl(
 
     override val discordToken: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[DISCORD_TOKEN] ?: ""
+            SecretBox.open(preferences[DISCORD_TOKEN] ?: "")
         }
 
     override suspend fun setDiscordToken(token: String) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                settings[DISCORD_TOKEN] = token
+                settings[DISCORD_TOKEN] = SecretBox.seal(token)
             }
         }
         Logger.i("Auth", if (token.isEmpty()) "Discord: token cleared" else "Discord: token saved")
@@ -1715,9 +1715,9 @@ internal class DataStoreManagerImpl(
 
     override val discordSession: Flow<DiscordSession?> =
         settingsDataStore.data.map { preferences ->
-            val accessToken = preferences[DISCORD_ACCESS_TOKEN]
-            val refreshToken = preferences[DISCORD_REFRESH_TOKEN]
-            if (accessToken.isNullOrEmpty() || refreshToken.isNullOrEmpty()) {
+            val accessToken = SecretBox.open(preferences[DISCORD_ACCESS_TOKEN] ?: "")
+            val refreshToken = SecretBox.open(preferences[DISCORD_REFRESH_TOKEN] ?: "")
+            if (accessToken.isEmpty() || refreshToken.isEmpty()) {
                 null
             } else {
                 DiscordSession(
@@ -1736,8 +1736,8 @@ internal class DataStoreManagerImpl(
                     settings.remove(DISCORD_REFRESH_TOKEN)
                     settings.remove(DISCORD_TOKEN_EXPIRES_AT)
                 } else {
-                    settings[DISCORD_ACCESS_TOKEN] = session.accessToken
-                    settings[DISCORD_REFRESH_TOKEN] = session.refreshToken
+                    settings[DISCORD_ACCESS_TOKEN] = SecretBox.seal(session.accessToken)
+                    settings[DISCORD_REFRESH_TOKEN] = SecretBox.seal(session.refreshToken)
                     settings[DISCORD_TOKEN_EXPIRES_AT] = session.expiresAtMs
                 }
             }
@@ -1760,7 +1760,7 @@ internal class DataStoreManagerImpl(
 
     override val lastfmSessionKey: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[LASTFM_SESSION_KEY] ?: ""
+            SecretBox.open(preferences[LASTFM_SESSION_KEY] ?: "")
         }
 
     override val lastfmUsername: Flow<String> =
@@ -1781,7 +1781,7 @@ internal class DataStoreManagerImpl(
     ) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                settings[LASTFM_SESSION_KEY] = sessionKey
+                settings[LASTFM_SESSION_KEY] = SecretBox.seal(sessionKey)
                 settings[LASTFM_USERNAME] = if (sessionKey.isEmpty()) "" else username
             }
         }
