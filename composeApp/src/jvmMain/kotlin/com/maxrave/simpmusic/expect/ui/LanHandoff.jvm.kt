@@ -1,0 +1,523 @@
+package com.maxrave.simpmusic.expect.ui
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
+import com.maxrave.domain.mediaservice.handler.PlayerEvent
+import com.maxrave.domain.mediaservice.handler.SimpleMediaState
+import com.maxrave.logger.Logger
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import org.koin.compose.koinInject
+import java.io.File
+import java.io.OutputStreamWriter
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.MulticastSocket
+import java.net.NetworkInterface
+import java.net.SocketException
+import java.net.URL
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.thread
+
+private const val TAG = "LanHandoffJVM"
+private const val HANDOFF_PORT = 48522
+private const val HANDOFF_GROUP = "239.255.48.22"
+private const val PROBE_MAGIC = "SMPLAY1?"
+private const val REPLY_MAGIC = "SMPLAY1!"
+
+private val lanJson = Json { ignoreUnknownKeys = true }
+
+private object LanHandoffJvmRuntime {
+    @Volatile
+    private var started = false
+
+    @Volatile
+    private var httpServer: HttpServer? = null
+
+    @Volatile
+    private var udpSocket: MulticastSocket? = null
+
+    @Volatile
+    private var listeningPort: Int = HANDOFF_PORT
+
+    @Volatile
+    private var nowPlayingVideoId: String = ""
+
+    @Volatile
+    private var nowPlayingTitle: String = ""
+
+    @Volatile
+    private var nowPlayingArtist: String = ""
+
+    @Volatile
+    private var nowPlayingIsPlaying: Boolean = false
+
+    @Volatile
+    private var nowPlayingPositionMs: Long = 0L
+
+    @Volatile
+    private var nowPlayingDurationMs: Long = 0L
+
+    private var mediaHandlerRef: MediaPlayerHandler? = null
+    @Volatile
+    private var onPlayVideoRef: ((String, Long) -> Unit)? = null
+    @Volatile
+    private var onQueueTrackRef: ((String, String, String, String, Int) -> Unit)? = null
+    private var deviceId: String = ""
+    private var deviceName: String = ""
+    private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Synchronized
+    fun ensureStarted(
+        mediaHandler: MediaPlayerHandler,
+        onPlayVideo: (String, Long) -> Unit,
+        onQueueTrack: (String, String, String, String, Int) -> Unit,
+    ) {
+        mediaHandlerRef = mediaHandler
+        onPlayVideoRef = onPlayVideo
+        onQueueTrackRef = onQueueTrack
+        if (started) return
+        started = true
+        deviceId = loadOrCreateDeviceId()
+        deviceName = resolveDeviceName()
+
+        runtimeScope.launch {
+            mediaHandler.nowPlaying.collect { item ->
+                nowPlayingVideoId = item?.mediaId.orEmpty()
+                nowPlayingTitle = item?.metadata?.title.orEmpty()
+                nowPlayingArtist = item?.metadata?.artist.orEmpty()
+            }
+        }
+        runtimeScope.launch {
+            mediaHandler.controlState.collect { state ->
+                nowPlayingIsPlaying = state.isPlaying
+            }
+        }
+        runtimeScope.launch {
+            mediaHandler.simpleMediaState.collect { state ->
+                when (state) {
+                    is SimpleMediaState.Progress -> if (state.progress >= 0L) nowPlayingPositionMs = state.progress
+                    is SimpleMediaState.Loading -> if (state.duration > 0L) nowPlayingDurationMs = state.duration
+                    is SimpleMediaState.Ready -> if (state.duration > 0L) nowPlayingDurationMs = state.duration
+                    else -> Unit
+                }
+            }
+        }
+
+        thread(isDaemon = true, name = "LanHandoffJVM-Start") {
+            startHttp()
+            startUdpResponder()
+        }
+    }
+
+    private fun loadOrCreateDeviceId(): String {
+        val dir = File(System.getProperty("user.home", "."), ".simpmusic")
+        val file = File(dir, "lan-handoff-id")
+        return runCatching {
+            if (file.isFile) {
+                file.readText(Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        }.getOrNull() ?: UUID.randomUUID().toString().also { id ->
+            runCatching {
+                dir.mkdirs()
+                file.writeText(id, Charsets.UTF_8)
+            }
+        }
+    }
+
+    private fun resolveDeviceName(): String {
+        val host =
+            runCatching { InetAddress.getLocalHost().hostName }.getOrNull().orEmpty().trim()
+                .ifBlank { System.getenv("COMPUTERNAME").orEmpty().trim() }
+                .ifBlank { System.getenv("HOSTNAME").orEmpty().trim() }
+        val osShort =
+            System.getProperty("os.name", "PC").let {
+                when {
+                    it.contains("Windows", ignoreCase = true) -> "Windows"
+                    it.contains("Linux", ignoreCase = true) -> "Linux"
+                    it.contains("Mac", ignoreCase = true) -> "macOS"
+                    else -> it
+                }
+            }
+        return if (host.isNotBlank()) host else "SimpMusic ($osShort)"
+    }
+
+    private fun statusJson(includeOk: Boolean): String =
+        buildJsonObject {
+            if (includeOk) put("ok", true)
+            put("id", deviceId)
+            put("name", deviceName)
+            put("kind", "desktop")
+            put("port", listeningPort)
+            put("nowPlayingVideoId", nowPlayingVideoId)
+            put("nowPlayingTitle", nowPlayingTitle)
+            put("nowPlayingArtist", nowPlayingArtist)
+            put("nowPlayingIsPlaying", nowPlayingIsPlaying)
+            put("nowPlayingPositionMs", nowPlayingPositionMs)
+            put("nowPlayingDurationMs", nowPlayingDurationMs)
+        }.toString()
+
+    private fun startHttp() {
+        try {
+            val server =
+                try {
+                    HttpServer.create(InetSocketAddress("0.0.0.0", HANDOFF_PORT), 0)
+                } catch (_: Throwable) {
+                    HttpServer.create(InetSocketAddress("0.0.0.0", 0), 0)
+                }
+            listeningPort = server.address.port
+            server.createContext("/ping") { ex ->
+                if (ex.requestMethod.equals("GET", ignoreCase = true)) {
+                    respondJson(ex, 200, statusJson(includeOk = true))
+                } else {
+                    respondJson(ex, 405, """{"ok":false,"error":"Method not allowed"}""")
+                }
+            }
+            server.createContext("/v1/play") { ex ->
+                if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+                    respondJson(ex, 405, """{"ok":false,"error":"Method not allowed"}""")
+                    return@createContext
+                }
+                try {
+                    val body = ex.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val obj = lanJson.parseToJsonElement(body).jsonObject
+                    val videoId = obj["videoId"]?.jsonPrimitive?.content?.trim().orEmpty()
+                    val positionMs = (obj["positionMs"]?.jsonPrimitive?.longOrNull ?: 0L).coerceAtLeast(0L)
+                    if (videoId.isBlank()) {
+                        respondJson(ex, 400, """{"ok":false,"error":"Missing videoId"}""")
+                        return@createContext
+                    }
+                    val playCallback = onPlayVideoRef
+                    if (playCallback != null) {
+                        runtimeScope.launch(Dispatchers.Main) {
+                            runCatching { playCallback(videoId, positionMs) }
+                        }
+                        Logger.i(TAG, "Playing handoff track in-process: $videoId @ ${positionMs}ms")
+                        respondJson(ex, 200, """{"ok":true}""")
+                    } else {
+                        respondJson(ex, 503, """{"ok":false,"error":"No playback handler"}""")
+                    }
+                } catch (e: Throwable) {
+                    Logger.e(TAG, "POST /v1/play failed", e)
+                    respondJson(ex, 400, """{"ok":false,"error":"Bad request"}""")
+                }
+            }
+            server.createContext("/v1/queue") { ex ->
+                if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+                    respondJson(ex, 405, """{"ok":false,"error":"Method not allowed"}""")
+                    return@createContext
+                }
+                try {
+                    val body = ex.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val obj = lanJson.parseToJsonElement(body).jsonObject
+                    val videoId = obj["videoId"]?.jsonPrimitive?.content?.trim().orEmpty()
+                    val title = obj.optString("title").trim()
+                    val artist = obj.optString("artist").trim()
+                    val thumbnail = obj.optString("thumbnail").trim()
+                    val durationSeconds = (obj["durationSeconds"]?.jsonPrimitive?.longOrNull ?: 0L).toInt().coerceAtLeast(0)
+                    if (videoId.isBlank()) {
+                        respondJson(ex, 400, """{"ok":false,"error":"Missing videoId"}""")
+                        return@createContext
+                    }
+                    val queueCallback = onQueueTrackRef
+                    if (queueCallback != null) {
+                        runtimeScope.launch(Dispatchers.Main) {
+                            runCatching { queueCallback(videoId, title, artist, thumbnail, durationSeconds) }
+                        }
+                        Logger.i(TAG, "Queued remote track in-process: $videoId ($title)")
+                        respondJson(ex, 200, """{"ok":true}""")
+                    } else {
+                        respondJson(ex, 503, """{"ok":false,"error":"No queue handler"}""")
+                    }
+                } catch (e: Throwable) {
+                    Logger.e(TAG, "POST /v1/queue failed", e)
+                    respondJson(ex, 400, """{"ok":false,"error":"Bad request"}""")
+                }
+            }
+            server.createContext("/v1/control") { ex ->
+                if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+                    respondJson(ex, 405, """{"ok":false,"error":"Method not allowed"}""")
+                    return@createContext
+                }
+                try {
+                    val body = ex.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val obj = lanJson.parseToJsonElement(body).jsonObject
+                    val action = obj["action"]?.jsonPrimitive?.content?.trim()?.uppercase().orEmpty()
+                    val handler = mediaHandlerRef
+                    if (handler == null) {
+                        respondJson(ex, 503, """{"ok":false,"error":"No media handler"}""")
+                        return@createContext
+                    }
+                    val event =
+                        when (action) {
+                            "PLAY_PAUSE" -> PlayerEvent.PlayPause
+                            "NEXT" -> PlayerEvent.Next
+                            "PREVIOUS" -> PlayerEvent.Previous
+                            else -> {
+                                respondJson(ex, 400, """{"ok":false,"error":"Unknown action"}""")
+                                return@createContext
+                            }
+                        }
+                    runtimeScope.launch(Dispatchers.Main) {
+                        runCatching { handler.onPlayerEvent(event) }
+                    }
+                    respondJson(ex, 200, """{"ok":true}""")
+                } catch (e: Throwable) {
+                    Logger.e(TAG, "POST /v1/control failed", e)
+                    respondJson(ex, 400, """{"ok":false,"error":"Bad request"}""")
+                }
+            }
+            server.executor = null
+            server.start()
+            httpServer = server
+            Logger.i(TAG, "Desktop LAN Handoff HTTP server listening on port $listeningPort ($deviceName)")
+        } catch (e: Throwable) {
+            Logger.e(TAG, "Failed to start Desktop LAN Handoff HTTP server", e)
+        }
+    }
+
+    private fun respondJson(
+        exchange: HttpExchange,
+        code: Int,
+        body: String,
+    ) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+        exchange.sendResponseHeaders(code, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+
+    private fun startUdpResponder() {
+        val socket =
+            try {
+                MulticastSocket(HANDOFF_PORT).apply { reuseAddress = true }
+            } catch (e: Exception) {
+                Logger.w(TAG, "Desktop LAN Handoff UDP socket unavailable: ${e.message}")
+                return
+            }
+        val group = InetSocketAddress(InetAddress.getByName(HANDOFF_GROUP), 0)
+        runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
+            .getOrDefault(emptyList())
+            .filter { runCatching { it.isUp && it.supportsMulticast() && !it.isLoopback }.getOrDefault(false) }
+            .forEach { nic -> runCatching { socket.joinGroup(group, nic) } }
+        udpSocket = socket
+        thread(isDaemon = true, name = "LanHandoffJVM-UDP") {
+            val buf = ByteArray(2048)
+            while (!socket.isClosed) {
+                val packet = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(packet)
+                } catch (_: SocketException) {
+                    break
+                }
+                val msg = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
+                if (msg.startsWith(PROBE_MAGIC)) {
+                    val payload = (REPLY_MAGIC + statusJson(includeOk = false)).toByteArray(Charsets.UTF_8)
+                    runCatching {
+                        socket.send(DatagramPacket(payload, payload.size, packet.socketAddress))
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun discoverDevices(): List<LanHandoffDevice> =
+        withContext(Dispatchers.IO) {
+            val found = ConcurrentHashMap<String, LanHandoffDevice>()
+            runCatching {
+                DatagramSocket().use { sock ->
+                    sock.soTimeout = 700
+                    sock.broadcast = true
+                    val probe = PROBE_MAGIC.toByteArray(Charsets.UTF_8)
+                    val targets =
+                        listOf(
+                            InetAddress.getByName(HANDOFF_GROUP),
+                            InetAddress.getByName("255.255.255.255"),
+                        )
+                    targets.forEach { addr ->
+                        runCatching { sock.send(DatagramPacket(probe, probe.size, addr, HANDOFF_PORT)) }
+                    }
+                    val deadline = System.currentTimeMillis() + 900L
+                    val buf = ByteArray(2048)
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            val packet = DatagramPacket(buf, buf.size)
+                            sock.receive(packet)
+                            val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
+                            if (text.startsWith(REPLY_MAGIC)) {
+                                val obj = lanJson.parseToJsonElement(text.removePrefix(REPLY_MAGIC)).jsonObject
+                                val id = obj.optString("id")
+                                val ip = packet.address?.hostAddress.orEmpty()
+                                if (id.isNotBlank() && id != deviceId && ip.isNotBlank()) {
+                                    found[id] =
+                                        LanHandoffDevice(
+                                            id = id,
+                                            name = obj.optString("name", "SimpMusic"),
+                                            kind = obj.optString("kind", "phone"),
+                                            ip = ip,
+                                            port = obj["port"]?.jsonPrimitive?.intOrNull ?: HANDOFF_PORT,
+                                            nowPlayingVideoId = obj.optString("nowPlayingVideoId"),
+                                            nowPlayingTitle = obj.optString("nowPlayingTitle"),
+                                            nowPlayingArtist = obj.optString("nowPlayingArtist"),
+                                            nowPlayingIsPlaying = obj["nowPlayingIsPlaying"]?.jsonPrimitive?.booleanOrNull ?: false,
+                                            nowPlayingPositionMs = obj["nowPlayingPositionMs"]?.jsonPrimitive?.longOrNull ?: 0L,
+                                            nowPlayingDurationMs = obj["nowPlayingDurationMs"]?.jsonPrimitive?.longOrNull ?: 0L,
+                                        )
+                                }
+                            }
+                        } catch (_: Exception) {
+                            break
+                        }
+                    }
+                }
+            }
+            found.values.sortedBy { it.name.lowercase() }
+        }
+
+    private fun JsonObject.optString(
+        key: String,
+        default: String = "",
+    ): String = this[key]?.jsonPrimitive?.content ?: default
+}
+
+@Composable
+actual fun LanHandoffHostEffect(
+    onPlayVideo: (videoId: String, positionMs: Long) -> Unit,
+    onQueueTrack: (videoId: String, title: String, artist: String, thumbnail: String, durationSeconds: Int) -> Unit,
+) {
+    val mediaHandler: MediaPlayerHandler = koinInject()
+    LaunchedEffect(Unit) {
+        LanHandoffJvmRuntime.ensureStarted(mediaHandler, onPlayVideo, onQueueTrack)
+    }
+}
+
+@Composable
+actual fun rememberLanHandoffDevices(discover: Boolean): List<LanHandoffDevice> {
+    var devices by remember { mutableStateOf<List<LanHandoffDevice>>(emptyList()) }
+    LaunchedEffect(discover) {
+        if (!discover) {
+            devices = emptyList()
+            return@LaunchedEffect
+        }
+        while (true) {
+            devices = LanHandoffJvmRuntime.discoverDevices()
+            delay(2_500L)
+        }
+    }
+    return devices
+}
+
+actual suspend fun sendPlaybackToLanDevice(
+    device: LanHandoffDevice,
+    videoId: String,
+    title: String,
+    artist: String,
+    positionMs: Long,
+): Boolean =
+    withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL("http://${device.ip}:${device.port}/v1/play").openConnection() as HttpURLConnection)
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 4_000
+            conn.readTimeout = 5_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            val body =
+                buildJsonObject {
+                    put("videoId", videoId)
+                    put("title", title)
+                    put("artist", artist)
+                    put("positionMs", positionMs)
+                }.toString()
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+            val ok = conn.responseCode in 200..299
+            conn.disconnect()
+            ok
+        } catch (e: Throwable) {
+            Logger.e(TAG, "Failed sending playback to ${device.name} (${device.ip}:${device.port})", e)
+            false
+        }
+    }
+
+actual suspend fun sendQueueToLanDevice(
+    device: LanHandoffDevice,
+    videoId: String,
+    title: String,
+    artist: String,
+    thumbnail: String,
+    durationSeconds: Int,
+): Boolean =
+    withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL("http://${device.ip}:${device.port}/v1/queue").openConnection() as HttpURLConnection)
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 4_000
+            conn.readTimeout = 5_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            val body =
+                buildJsonObject {
+                    put("videoId", videoId)
+                    put("title", title)
+                    put("artist", artist)
+                    put("thumbnail", thumbnail)
+                    put("durationSeconds", durationSeconds)
+                }.toString()
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+            val ok = conn.responseCode in 200..299
+            conn.disconnect()
+            ok
+        } catch (e: Throwable) {
+            Logger.e(TAG, "Failed queuing track to ${device.name} (${device.ip}:${device.port})", e)
+            false
+        }
+    }
+
+actual suspend fun sendControlToLanDevice(
+    device: LanHandoffDevice,
+    action: LanControlAction,
+): Boolean =
+    withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL("http://${device.ip}:${device.port}/v1/control").openConnection() as HttpURLConnection)
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 3_000
+            conn.readTimeout = 4_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            val body = buildJsonObject { put("action", action.name) }.toString()
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+            val ok = conn.responseCode in 200..299
+            conn.disconnect()
+            ok
+        } catch (e: Throwable) {
+            Logger.e(TAG, "Failed sending control $action to ${device.name} (${device.ip}:${device.port})", e)
+            false
+        }
+    }
