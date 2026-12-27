@@ -17,7 +17,7 @@
 
 | File | Platform / Device | Architecture | Size |
 | --- | --- | --- | --- |
-| `SimpMusic-Telefon-2.9.0-arm64-v8a.apk` | Android Smartphones | `arm64-v8a` | 29.92 MB |
+| `SimpMusic-Smartphone-2.9.0-arm64-v8a.apk` | Android Smartphones | `arm64-v8a` | 29.92 MB |
 | `SimpMusic-TV-2.9.0-armeabi-v7a.apk` | Android TV / Google TV / TV Stick | `armeabi-v7a` | 29.88 MB |
 | `SimpMusic-Universal-2.9.0.apk` | Android + Android TV (universal) | `armeabi-v7a` + `arm64-v8a` | 56.61 MB |
 | `SimpMusic-Windows-2.9.0-x64.zip` | Windows 10/11 (portable) | `x64` (`SimpMusic.exe` + `JRE 21` + `libmpv-2.dll`) | 224.86 MB |
@@ -56,7 +56,7 @@ File integrity checksums: `SHA256SUMS.txt`.
 ## 🛠️ Installation Guide
 
 ### 1. Android (Phone)
-1. Download `SimpMusic-Telefon-2.9.0-arm64-v8a.apk` (or `SimpMusic-Universal-2.9.0.apk`).
+1. Download `SimpMusic-Smartphone-2.9.0-arm64-v8a.apk` (or `SimpMusic-Universal-2.9.0.apk`).
 2. Open the APK and allow installation from unknown sources if prompted.
 3. Install and launch.
    - Updates install cleanly over previous versions signed with the same key without losing data.
