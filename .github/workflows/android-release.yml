@@ -234,7 +234,7 @@ jobs:
         run: ./gradlew exportLibraryDefinitions
 
       - name: Cache mpv-natives
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: mpv-natives
           key: mpv-natives-${{ hashFiles('composeApp/build.gradle.kts') }}
