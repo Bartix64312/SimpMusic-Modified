@@ -69,8 +69,15 @@ class LogInViewModel(
     }
 
     fun saveDiscordToken(token: String) {
+        val cleaned =
+            token
+                .trim()
+                .removePrefix("Bearer ")
+                .removePrefix("bearer ")
+                .trim('"', '\'')
+                .filterNot { it.isWhitespace() }
         viewModelScope.launch {
-            dataStoreManager.setDiscordToken(token)
+            dataStoreManager.setDiscordToken(cleaned)
         }
     }
 

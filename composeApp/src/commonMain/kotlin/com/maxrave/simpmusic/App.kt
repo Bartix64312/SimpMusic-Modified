@@ -80,6 +80,16 @@ import com.maxrave.simpmusic.expect.isTvDevice
 import com.maxrave.simpmusic.expect.openUrl
 import com.maxrave.simpmusic.expect.ui.LanControlAction
 import com.maxrave.simpmusic.expect.ui.LanHandoffHostEffect
+import com.maxrave.simpmusic.expect.ui.LanHandoffDevice
+import com.maxrave.simpmusic.ui.component.RemoteLanQueueSheet
+import com.maxrave.simpmusic.ui.component.TV_SCREENSAVER_PREF_KEY
+import com.maxrave.simpmusic.ui.component.TvAmbientScreensaver
+import com.maxrave.simpmusic.ui.icon.QueueMusic
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import com.maxrave.domain.utils.connectArtists
+import kotlinx.coroutines.delay
 import com.maxrave.simpmusic.expect.ui.LocalAppWindowHeight
 import com.maxrave.simpmusic.expect.ui.layerBackdrop
 import com.maxrave.simpmusic.expect.ui.LocalAppBackdrop
@@ -137,6 +147,7 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
@@ -592,6 +603,42 @@ fun App(
         // On Desktop the page is the panel: its colour is painted outside the recorded layer, and
         // colorScheme.background carries the seed's hue, which the glass's saturation boost brings out.
         val backdrop = rememberBackdrop(if (isDesktopShell) desktopPanel else MaterialTheme.colorScheme.background)
+        val isTvAmbientHost = isTvDevice()
+        val dataStoreForAmbient: DataStoreManager = koinInject()
+        val ambientEnabled by remember(dataStoreForAmbient) {
+            dataStoreForAmbient.getString(TV_SCREENSAVER_PREF_KEY).map { value: String? -> value != DataStoreManager.FALSE }
+        }.collectAsStateWithLifecycle(initialValue = true)
+        val controllerState by viewModel.controllerState.collectAsStateWithLifecycle()
+        val timelineState by viewModel.timeline.collectAsStateWithLifecycle()
+        var lastTvInteractionTick by remember { mutableStateOf(0L) }
+        var showTvScreensaver by remember { mutableStateOf(false) }
+
+        LaunchedEffect(isTvAmbientHost, ambientEnabled, controllerState.isPlaying, lastTvInteractionTick) {
+            if (!isTvAmbientHost || !ambientEnabled || !controllerState.isPlaying) {
+                showTvScreensaver = false
+                return@LaunchedEffect
+            }
+            showTvScreensaver = false
+            delay(90_000L)
+            showTvScreensaver = true
+        }
+
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .onPreviewKeyEvent { ev ->
+                        if (isTvAmbientHost && ev.type == KeyEventType.KeyDown) {
+                            if (showTvScreensaver) {
+                                showTvScreensaver = false
+                                lastTvInteractionTick++
+                                return@onPreviewKeyEvent true
+                            }
+                            lastTvInteractionTick++
+                        }
+                        false
+                    },
+        ) {
         Scaffold(
             // Watches for userStarted without consuming anything. Dialogs and sheets are windows or
             // layers of their own, so a press inside one (closing the update dialog, say) does not count.
@@ -621,6 +668,14 @@ fun App(
                         val appScope = rememberCoroutineScope()
                         val lanDevices = rememberLanHandoffDevices(discover = !isTvDevice())
                         var dismissedRemoteKey by remember { mutableStateOf<String?>(null) }
+                        var remoteQueueDevice by remember { mutableStateOf<LanHandoffDevice?>(null) }
+                        remoteQueueDevice?.let { qDevice ->
+                            RemoteLanQueueSheet(
+                                device = qDevice,
+                                onDismiss = { remoteQueueDevice = null },
+                                onToast = { viewModel.makeToast(it) },
+                            )
+                        }
                         val activeRemote =
                             lanDevices.firstOrNull {
                                 it.nowPlayingTitle.isNotBlank() &&
@@ -682,6 +737,15 @@ fun App(
                                                 color = MaterialTheme.colorScheme.onSurface,
                                                 maxLines = 1,
                                                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { remoteQueueDevice = remote },
+                                        ) {
+                                            Icon(
+                                                imageVector = SimpIcons.QueueMusic,
+                                                contentDescription = "Kolejka i głośność",
+                                                tint = MaterialTheme.colorScheme.onSurface,
                                             )
                                         }
                                         IconButton(
@@ -1283,5 +1347,21 @@ fun App(
                 }
             },
         )
+        if (isTvAmbientHost) {
+            val song = nowPlayingData?.songEntity
+            TvAmbientScreensaver(
+                visible = showTvScreensaver && song != null,
+                title = song?.title.orEmpty(),
+                artist = song?.artistName?.connectArtists().orEmpty(),
+                thumbnailUrl = song?.thumbnails,
+                positionMs = timelineState.current,
+                durationMs = timelineState.total,
+                onDismiss = {
+                    showTvScreensaver = false
+                    lastTvInteractionTick++
+                },
+            )
+        }
+        }
     }
 }

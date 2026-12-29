@@ -2,8 +2,12 @@ package com.maxrave.simpmusic.expect.ui
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.utils.toListName
+import java.security.MessageDigest
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -114,13 +118,74 @@ private object LanHandoffRuntime {
     private var onPlayVideoRef: ((String, Long) -> Unit)? = null
     @Volatile
     private var onQueueTrackRef: ((String, String, String, String, Int) -> Unit)? = null
+    @Volatile
+    private var serverPin: String = ""
+    @Volatile
+    private var pinFailedAttempts: Int = 0
+    @Volatile
+    private var pinLockedUntilMs: Long = 0L
+    private val peerPins = ConcurrentHashMap<String, String>()
     private var deviceId: String = ""
     private var deviceName: String = ""
     private var deviceKind: String = "phone"
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val rateBuckets = ConcurrentHashMap<String, ArrayDeque<Long>>()
 
-    private fun checkLanPostAllowed(remoteHost: String?, originHeader: String?): HttpStatusCode? {
+    fun setLocalPin(pin: String) {
+        serverPin = pin.trim().take(16)
+        pinFailedAttempts = 0
+        pinLockedUntilMs = 0L
+    }
+
+    fun setPeerPin(
+        peerId: String,
+        pin: String,
+    ) {
+        val clean = pin.trim().take(16)
+        if (clean.isEmpty()) peerPins.remove(peerId) else peerPins[peerId] = clean
+        appContext?.getSharedPreferences("simpmusic_lan_handoff", Context.MODE_PRIVATE)?.edit()?.apply {
+            if (clean.isEmpty()) remove("peer_pin_$peerId") else putString("peer_pin_$peerId", clean)
+            apply()
+        }
+    }
+
+    fun getPeerPin(peerId: String): String {
+        peerPins[peerId]?.let { return it }
+        val loaded =
+            appContext
+                ?.getSharedPreferences("simpmusic_lan_handoff", Context.MODE_PRIVATE)
+                ?.getString("peer_pin_$peerId", "")
+                .orEmpty()
+        if (loaded.isNotEmpty()) peerPins[peerId] = loaded
+        return loaded
+    }
+
+    private fun getVolumePercent(): Int {
+        val ctx = appContext ?: return -1
+        return runCatching {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            ((cur * 100f) / max).toInt().coerceIn(0, 100)
+        }.getOrDefault(-1)
+    }
+
+    private fun setVolumePercent(percent: Int): Boolean {
+        val ctx = appContext ?: return false
+        return runCatching {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val target = ((percent.coerceIn(0, 100) / 100f) * max).toInt().coerceIn(0, max)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun checkLanPostAllowed(
+        remoteHost: String?,
+        originHeader: String?,
+        pinHeader: String?,
+    ): HttpStatusCode? {
         if (!isPrivateOrLoopbackHost(remoteHost)) return HttpStatusCode.Forbidden
         // Real SimpMusic apps never send a browser Origin header; reject browser CSRF attempts.
         if (!originHeader.isNullOrBlank()) return HttpStatusCode.Forbidden
@@ -133,6 +198,20 @@ private object LanHandoffRuntime {
             }
             if (bucket.size >= RATE_LIMIT_MAX_REQUESTS) return HttpStatusCode.TooManyRequests
             bucket.addLast(now)
+        }
+        val expectedPin = serverPin
+        if (expectedPin.isNotEmpty()) {
+            if (now < pinLockedUntilMs) return HttpStatusCode.TooManyRequests
+            val supplied = pinHeader?.trim().orEmpty()
+            if (!MessageDigest.isEqual(supplied.encodeToByteArray(), expectedPin.encodeToByteArray())) {
+                pinFailedAttempts++
+                if (pinFailedAttempts >= 5) {
+                    pinLockedUntilMs = now + 60_000L
+                    pinFailedAttempts = 0
+                }
+                return HttpStatusCode.Unauthorized
+            }
+            pinFailedAttempts = 0
         }
         return null
     }
@@ -208,6 +287,8 @@ private object LanHandoffRuntime {
             put("nowPlayingIsPlaying", nowPlayingIsPlaying)
             put("nowPlayingPositionMs", nowPlayingPositionMs)
             put("nowPlayingDurationMs", nowPlayingDurationMs)
+            put("volumePercent", getVolumePercent())
+            put("pinRequired", serverPin.isNotEmpty())
         }
 
     private fun startHttp() {
@@ -237,7 +318,7 @@ private object LanHandoffRuntime {
                     call.respondText(statusJson(includeOk = true).toString(), ContentType.Application.Json, HttpStatusCode.OK)
                 }
                 post("/v1/play") {
-                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"])
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"], call.request.headers["X-SimpMusic-Pin"])
                     if (denied != null) {
                         call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
                         return@post
@@ -290,7 +371,7 @@ private object LanHandoffRuntime {
                     }
                 }
                 post("/v1/queue") {
-                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"])
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"], call.request.headers["X-SimpMusic-Pin"])
                     if (denied != null) {
                         call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
                         return@post
@@ -327,7 +408,7 @@ private object LanHandoffRuntime {
                     }
                 }
                 post("/v1/control") {
-                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"])
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"], call.request.headers["X-SimpMusic-Pin"])
                     if (denied != null) {
                         call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
                         return@post
@@ -362,6 +443,136 @@ private object LanHandoffRuntime {
                     } catch (e: Throwable) {
                         Logger.e(TAG, "POST /v1/control failed", e)
                         call.respondText("""{"ok":false,"error":"${e.message ?: "error"}"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
+                    }
+                }
+                get("/v1/volume") {
+                    if (!isPrivateOrLoopbackHost(call.request.local.remoteAddress)) {
+                        call.respondText("""{"ok":false,"error":"LAN only"}""", ContentType.Application.Json, HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    call.respondText(JSONObject().put("ok", true).put("volumePercent", getVolumePercent()).toString(), ContentType.Application.Json, HttpStatusCode.OK)
+                }
+                post("/v1/volume") {
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"], call.request.headers["X-SimpMusic-Pin"])
+                    if (denied != null) {
+                        call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
+                        return@post
+                    }
+                    try {
+                        val json = JSONObject(call.receiveText().take(MAX_LAN_BODY_CHARS))
+                        val percent = json.optInt("volumePercent", -1).coerceIn(0, 100)
+                        val ok = setVolumePercent(percent)
+                        call.respondText(JSONObject().put("ok", ok).put("volumePercent", getVolumePercent()).toString(), ContentType.Application.Json, if (ok) HttpStatusCode.OK else HttpStatusCode.InternalServerError)
+                    } catch (e: Throwable) {
+                        call.respondText("""{"ok":false,"error":"Bad request"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
+                    }
+                }
+                get("/v1/queue") {
+                    if (!isPrivateOrLoopbackHost(call.request.local.remoteAddress)) {
+                        call.respondText("""{"ok":false,"error":"LAN only"}""", ContentType.Application.Json, HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val handler = mediaHandlerRef
+                    val tracks = handler?.queueData?.value?.data?.listTracks.orEmpty()
+                    val currentIdx = handler?.currentOrderIndex() ?: -1
+                    val start = (currentIdx.coerceAtLeast(0) - 1).coerceAtLeast(0)
+                    val end = (start + 80).coerceAtMost(tracks.size)
+                    val arr = org.json.JSONArray()
+                    for (i in start until end) {
+                        val t = tracks[i]
+                        arr.put(
+                            JSONObject()
+                                .put("index", i)
+                                .put("videoId", t.videoId)
+                                .put("title", t.title)
+                                .put("artist", t.artists?.toListName()?.joinToString(", ").orEmpty())
+                                .put("isCurrent", i == currentIdx),
+                        )
+                    }
+                    call.respondText(
+                        JSONObject()
+                            .put("ok", true)
+                            .put("currentIndex", currentIdx)
+                            .put("volumePercent", getVolumePercent())
+                            .put("pinRequired", serverPin.isNotEmpty())
+                            .put("items", arr)
+                            .toString(),
+                        ContentType.Application.Json,
+                        HttpStatusCode.OK,
+                    )
+                }
+                post("/v1/queue/remove") {
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"], call.request.headers["X-SimpMusic-Pin"])
+                    if (denied != null) {
+                        call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
+                        return@post
+                    }
+                    val handler = mediaHandlerRef ?: run {
+                        call.respondText("""{"ok":false}""", ContentType.Application.Json, HttpStatusCode.ServiceUnavailable)
+                        return@post
+                    }
+                    try {
+                        val json = JSONObject(call.receiveText().take(MAX_LAN_BODY_CHARS))
+                        val idx = json.optInt("index", -1)
+                        val vid = json.optString("videoId").trim()
+                        val list = handler.queueData.value?.data?.listTracks.orEmpty()
+                        if (idx !in list.indices || (vid.isNotEmpty() && list[idx].videoId != vid)) {
+                            call.respondText("""{"ok":false,"error":"Index mismatch"}""", ContentType.Application.Json, HttpStatusCode.Conflict)
+                            return@post
+                        }
+                        withContext(Dispatchers.Main) { handler.removeMediaItem(idx) }
+                        call.respondText("""{"ok":true}""", ContentType.Application.Json, HttpStatusCode.OK)
+                    } catch (e: Throwable) {
+                        call.respondText("""{"ok":false,"error":"Bad request"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
+                    }
+                }
+                post("/v1/queue/move") {
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"], call.request.headers["X-SimpMusic-Pin"])
+                    if (denied != null) {
+                        call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
+                        return@post
+                    }
+                    val handler = mediaHandlerRef ?: run {
+                        call.respondText("""{"ok":false}""", ContentType.Application.Json, HttpStatusCode.ServiceUnavailable)
+                        return@post
+                    }
+                    try {
+                        val json = JSONObject(call.receiveText().take(MAX_LAN_BODY_CHARS))
+                        val from = json.optInt("from", -1)
+                        val to = json.optInt("to", -1)
+                        val list = handler.queueData.value?.data?.listTracks.orEmpty()
+                        if (from !in list.indices || to !in list.indices || from == to) {
+                            call.respondText("""{"ok":false,"error":"Invalid indices"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
+                            return@post
+                        }
+                        withContext(Dispatchers.Main) { handler.swap(from, to) }
+                        call.respondText("""{"ok":true}""", ContentType.Application.Json, HttpStatusCode.OK)
+                    } catch (e: Throwable) {
+                        call.respondText("""{"ok":false,"error":"Bad request"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
+                    }
+                }
+                post("/v1/queue/play") {
+                    val denied = checkLanPostAllowed(call.request.local.remoteAddress, call.request.headers["Origin"], call.request.headers["X-SimpMusic-Pin"])
+                    if (denied != null) {
+                        call.respondText("""{"ok":false,"error":"Rejected"}""", ContentType.Application.Json, denied)
+                        return@post
+                    }
+                    val handler = mediaHandlerRef ?: run {
+                        call.respondText("""{"ok":false}""", ContentType.Application.Json, HttpStatusCode.ServiceUnavailable)
+                        return@post
+                    }
+                    try {
+                        val json = JSONObject(call.receiveText().take(MAX_LAN_BODY_CHARS))
+                        val idx = json.optInt("index", -1)
+                        val list = handler.queueData.value?.data?.listTracks.orEmpty()
+                        if (idx !in list.indices) {
+                            call.respondText("""{"ok":false,"error":"Invalid index"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
+                            return@post
+                        }
+                        withContext(Dispatchers.Main) { handler.playMediaItemInMediaSource(idx) }
+                        call.respondText("""{"ok":true}""", ContentType.Application.Json, HttpStatusCode.OK)
+                    } catch (e: Throwable) {
+                        call.respondText("""{"ok":false,"error":"Bad request"}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
                     }
                 }
             }
@@ -442,6 +653,8 @@ private object LanHandoffRuntime {
                                             nowPlayingIsPlaying = json.optBoolean("nowPlayingIsPlaying", false),
                                             nowPlayingPositionMs = json.optLong("nowPlayingPositionMs", 0L),
                                             nowPlayingDurationMs = json.optLong("nowPlayingDurationMs", 0L),
+                                            volumePercent = json.optInt("volumePercent", -1),
+                                            pinRequired = json.optBoolean("pinRequired", false),
                                         )
                                 }
                             }
@@ -455,6 +668,19 @@ private object LanHandoffRuntime {
         }
 }
 
+actual fun setLocalLanHandoffPin(pin: String) {
+    LanHandoffRuntime.setLocalPin(pin)
+}
+
+actual fun setSavedLanPeerPin(
+    deviceId: String,
+    pin: String,
+) {
+    LanHandoffRuntime.setPeerPin(deviceId, pin)
+}
+
+actual fun getSavedLanPeerPin(deviceId: String): String = LanHandoffRuntime.getPeerPin(deviceId)
+
 @Composable
 actual fun LanHandoffHostEffect(
     onPlayVideo: (videoId: String, positionMs: Long) -> Unit,
@@ -463,8 +689,12 @@ actual fun LanHandoffHostEffect(
     val context = LocalContext.current
     val isTv = isTvDevice()
     val mediaHandler: MediaPlayerHandler = koinInject()
+    val dataStoreManager: DataStoreManager = koinInject()
     LaunchedEffect(Unit) {
         LanHandoffRuntime.ensureStarted(context, isTv, mediaHandler, onPlayVideo, onQueueTrack)
+        dataStoreManager.getString(LAN_HANDOFF_PIN_PREF_KEY).collect { pin ->
+            LanHandoffRuntime.setLocalPin(pin.orEmpty())
+        }
     }
 }
 
@@ -499,6 +729,7 @@ actual suspend fun sendPlaybackToLanDevice(
             conn.readTimeout = 5_000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            LanHandoffRuntime.getPeerPin(device.id).takeIf { it.isNotEmpty() }?.let { conn.setRequestProperty("X-SimpMusic-Pin", it) }
             val body =
                 JSONObject()
                     .put("videoId", videoId)
@@ -532,6 +763,7 @@ actual suspend fun sendQueueToLanDevice(
             conn.readTimeout = 5_000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            LanHandoffRuntime.getPeerPin(device.id).takeIf { it.isNotEmpty() }?.let { conn.setRequestProperty("X-SimpMusic-Pin", it) }
             val body =
                 JSONObject()
                     .put("videoId", videoId)
@@ -562,6 +794,7 @@ actual suspend fun sendControlToLanDevice(
             conn.readTimeout = 4_000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            LanHandoffRuntime.getPeerPin(device.id).takeIf { it.isNotEmpty() }?.let { conn.setRequestProperty("X-SimpMusic-Pin", it) }
             val body = JSONObject().put("action", action.name).toString()
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
             val ok = conn.responseCode in 200..299
@@ -569,6 +802,112 @@ actual suspend fun sendControlToLanDevice(
             ok
         } catch (e: Throwable) {
             Logger.e(TAG, "Failed sending control $action to ${device.name} (${device.ip}:${device.port})", e)
+            false
+        }
+    }
+
+actual suspend fun setLanDeviceVolume(
+    device: LanHandoffDevice,
+    percent: Int,
+): Boolean =
+    withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL("http://${device.ip}:${device.port}/v1/volume").openConnection() as HttpURLConnection)
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 3_000
+            conn.readTimeout = 4_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            LanHandoffRuntime.getPeerPin(device.id).takeIf { it.isNotEmpty() }?.let { conn.setRequestProperty("X-SimpMusic-Pin", it) }
+            val body = JSONObject().put("volumePercent", percent.coerceIn(0, 100)).toString()
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+            val ok = conn.responseCode in 200..299
+            conn.disconnect()
+            ok
+        } catch (e: Throwable) {
+            Logger.e(TAG, "Failed setting volume on ${device.name}", e)
+            false
+        }
+    }
+
+actual suspend fun fetchLanDeviceQueue(device: LanHandoffDevice): LanQueueSnapshot? =
+    withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL("http://${device.ip}:${device.port}/v1/queue").openConnection() as HttpURLConnection)
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 3_500
+            conn.readTimeout = 4_500
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            conn.disconnect()
+            val obj = JSONObject(text)
+            val arr = obj.optJSONArray("items") ?: org.json.JSONArray()
+            val items =
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        add(
+                            LanQueueItem(
+                                index = o.optInt("index", i),
+                                videoId = o.optString("videoId"),
+                                title = o.optString("title"),
+                                artist = o.optString("artist"),
+                                isCurrent = o.optBoolean("isCurrent", false),
+                            ),
+                        )
+                    }
+                }
+            LanQueueSnapshot(
+                currentIndex = obj.optInt("currentIndex", -1),
+                items = items,
+                volumePercent = obj.optInt("volumePercent", -1),
+                pinRequired = obj.optBoolean("pinRequired", false),
+            )
+        } catch (e: Throwable) {
+            Logger.e(TAG, "Failed fetching queue from ${device.name}", e)
+            null
+        }
+    }
+
+actual suspend fun mutateLanDeviceQueue(
+    device: LanHandoffDevice,
+    action: String,
+    index: Int,
+    videoId: String,
+    toIndex: Int,
+): Boolean =
+    withContext(Dispatchers.IO) {
+        try {
+            val path =
+                when (action) {
+                    "remove" -> "/v1/queue/remove"
+                    "move" -> "/v1/queue/move"
+                    "play" -> "/v1/queue/play"
+                    else -> return@withContext false
+                }
+            val conn = (URL("http://${device.ip}:${device.port}$path").openConnection() as HttpURLConnection)
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 3_000
+            conn.readTimeout = 4_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            LanHandoffRuntime.getPeerPin(device.id).takeIf { it.isNotEmpty() }?.let { conn.setRequestProperty("X-SimpMusic-Pin", it) }
+            val body =
+                JSONObject()
+                    .put("index", index)
+                    .put("videoId", videoId)
+                    .put("from", index)
+                    .put("to", toIndex)
+                    .toString()
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+            val ok = conn.responseCode in 200..299
+            conn.disconnect()
+            ok
+        } catch (e: Throwable) {
+            Logger.e(TAG, "Failed mutating queue ($action) on ${device.name}", e)
             false
         }
     }

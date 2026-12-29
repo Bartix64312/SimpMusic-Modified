@@ -99,7 +99,14 @@ internal class LoginSyncStore(
                 add(LoginSyncService.LASTFM)
             }
             bundle.discord?.takeIf { it.token.isNotEmpty() || it.session != null }?.let { discord ->
-                if (discord.token.isNotEmpty()) dataStore.setDiscordToken(discord.token.trim())
+                val cleanedToken =
+                    discord.token
+                        .trim()
+                        .removePrefix("Bearer ")
+                        .removePrefix("bearer ")
+                        .trim('"', '\'')
+                        .filterNot { it.isWhitespace() }
+                if (cleanedToken.isNotEmpty()) dataStore.setDiscordToken(cleanedToken)
                 discord.session?.let {
                     dataStore.setDiscordSession(DiscordSession(it.accessToken, it.refreshToken, it.expiresAtMs))
                 }

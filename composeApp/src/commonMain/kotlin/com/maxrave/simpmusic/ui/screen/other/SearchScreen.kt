@@ -104,10 +104,12 @@ import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.toSongEntity
 import com.maxrave.domain.utils.toTrack
 import com.maxrave.simpmusic.Platform
+import com.maxrave.simpmusic.expect.isTvDevice
 import com.maxrave.simpmusic.expect.ui.DesktopMiniPlayerClearance
 import com.maxrave.simpmusic.expect.ui.PlatformBackHandler
 import com.maxrave.simpmusic.expect.ui.SongRecognitionSheet
 import com.maxrave.simpmusic.expect.ui.VerticalScrollBar
+import com.maxrave.simpmusic.expect.ui.VoiceSearchActionButton
 import com.maxrave.simpmusic.expect.ui.layerBackdrop
 import com.maxrave.simpmusic.expect.ui.rememberBackdrop
 import com.maxrave.simpmusic.extension.ultraThinBarStyle
@@ -1234,6 +1236,23 @@ fun SearchScreen(
                                     imageVector = SimpIcons.Close,
                                     contentDescription = "Clear search",
                                 )
+                            }
+                        } else if (isTvDevice()) {
+                            VoiceSearchActionButton { spoken ->
+                                searchText = spoken
+                                isSearchSubmitted = true
+                                focusManager.clearFocus()
+                                searchViewModel.insertSearchHistory(spoken)
+                                when (searchScreenState.searchType) {
+                                    SearchType.ALL -> searchViewModel.searchAll(spoken)
+                                    SearchType.SONGS -> searchViewModel.searchSongs(spoken)
+                                    SearchType.VIDEOS -> searchViewModel.searchVideos(spoken)
+                                    SearchType.ALBUMS -> searchViewModel.searchAlbums(spoken)
+                                    SearchType.ARTISTS -> searchViewModel.searchArtists(spoken)
+                                    SearchType.PLAYLISTS -> searchViewModel.searchPlaylists(spoken)
+                                    SearchType.FEATURED_PLAYLISTS -> searchViewModel.searchFeaturedPlaylist(spoken)
+                                    SearchType.PODCASTS -> searchViewModel.searchPodcast(spoken)
+                                }
                             }
                         } else if (getPlatform() == Platform.Android) {
                             // An empty field offers song recognition instead (Android only).

@@ -30,7 +30,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,6 +50,9 @@ import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.simpmusic.Platform
 import com.maxrave.simpmusic.expect.ui.DeviceVolumeController
 import com.maxrave.simpmusic.expect.ui.LanControlAction
+import com.maxrave.simpmusic.expect.ui.LanHandoffDevice
+import com.maxrave.simpmusic.ui.component.RemoteLanQueueSheet
+import com.maxrave.simpmusic.ui.icon.Tune
 import com.maxrave.simpmusic.expect.ui.rememberCastReceivers
 import com.maxrave.simpmusic.expect.ui.rememberDeviceVolumeController
 import com.maxrave.simpmusic.expect.ui.rememberLanHandoffDevices
@@ -134,9 +140,17 @@ internal fun AppleMusicOutputSheet(
         val localDensity = LocalDensity.current
         // Scanning for receivers only while this is open: discovery keeps the radio busy.
         val cast = rememberCastReceivers(discover = true)
-        val lanDevices = rememberLanHandoffDevices(discover = true)
         val mediaHandler = koinInject<MediaPlayerHandler>()
         val sharedViewModel = koinInject<SharedViewModel>()
+        val lanDevices = rememberLanHandoffDevices(discover = true)
+        var remoteQueueDevice by remember { mutableStateOf<LanHandoffDevice?>(null) }
+        remoteQueueDevice?.let { qDevice ->
+            RemoteLanQueueSheet(
+                device = qDevice,
+                onDismiss = { remoteQueueDevice = null },
+                onToast = { sharedViewModel.makeToast(it) },
+            )
+        }
         // Devices coming and going update the list on their own; the system's own route changing does not.
         LaunchedEffect(Unit) { onRefresh() }
 
@@ -219,6 +233,17 @@ internal fun AppleMusicOutputSheet(
                                 colors = colors,
                                 trailingContent = {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = { remoteQueueDevice = target },
+                                            modifier = Modifier.size(48.dp).tvFocusRing(shape = CircleShape),
+                                        ) {
+                                            Icon(
+                                                imageVector = SimpIcons.Tune,
+                                                contentDescription = "Kolejka i głośność",
+                                                tint = colors.content,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
                                         IconButton(
                                             onClick = {
                                                 val current = mediaHandler.player.currentMediaItem

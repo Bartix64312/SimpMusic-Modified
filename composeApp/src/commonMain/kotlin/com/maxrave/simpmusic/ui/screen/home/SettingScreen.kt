@@ -110,6 +110,10 @@ import com.maxrave.domain.data.model.librarysync.LibrarySyncProblem
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
 import com.maxrave.domain.mediaservice.handler.LockScreenLyricsMode
+import com.maxrave.simpmusic.expect.ui.JamSessionDialog
+import com.maxrave.simpmusic.expect.ui.LAN_HANDOFF_PIN_PREF_KEY
+import com.maxrave.simpmusic.expect.ui.setLocalLanHandoffPin
+import com.maxrave.simpmusic.ui.component.TV_SCREENSAVER_PREF_KEY
 import com.maxrave.domain.repository.ImportProgress
 import com.maxrave.domain.repository.LibrarySyncHostRepository
 import com.maxrave.domain.utils.LocalResource
@@ -1820,6 +1824,72 @@ fun SettingScreen(
                             smallSubtitle = true,
                             onClick = { sharedViewModel.clearUpcomingAutoQueue() },
                         )
+                        val lanPin by remember(settingsDataStore) {
+                            settingsDataStore.getString(LAN_HANDOFF_PIN_PREF_KEY)
+                        }.collectAsStateWithLifecycle(initialValue = "")
+                        val lanPinText = lanPin.orEmpty()
+                        var showJamSession by remember { mutableStateOf(false) }
+                        if (showJamSession) {
+                            JamSessionDialog(onDismiss = { showJamSession = false })
+                        }
+                        SettingItem(
+                            title = "Tryb Impreza (Jam Session QR)",
+                            subtitle = "Udostępnij kod QR — znajomi dorzucają piosenki z przeglądarki bez instalacji apki (limit 5 / 5 min)",
+                            smallSubtitle = true,
+                            onClick = { showJamSession = true },
+                        )
+                        if (isTv) {
+                            val screensaverEnabled by remember(settingsDataStore) {
+                                settingsDataStore.getString(TV_SCREENSAVER_PREF_KEY).map { it != DataStoreManager.FALSE }
+                            }.collectAsStateWithLifecycle(initialValue = true)
+                            SettingItem(
+                                title = "Wygaszacz na TV (Ambient)",
+                                subtitle = "Po 90 s bezczynności podczas odtwarzania pokazuje zegar, okładkę i tekst z przesuwaniem pikseli OLED",
+                                smallSubtitle = true,
+                                switch = (
+                                    screensaverEnabled to { enabled ->
+                                        coroutineScope.launch {
+                                            settingsDataStore.putString(
+                                                TV_SCREENSAVER_PREF_KEY,
+                                                if (enabled) TRUE else DataStoreManager.FALSE,
+                                            )
+                                        }
+                                    }
+                                ),
+                            )
+                        }
+                        SettingItem(
+                            title = "PIN sterowania w LAN (opcjonalny)",
+                            subtitle =
+                                if (lanPinText.isBlank()) {
+                                    "Wyłączony — wszystkie urządzenia w Twojej sieci Wi-Fi mogą sterować i edytować kolejkę"
+                                } else {
+                                    "Włączony — zdalne sterowanie, głośność i kolejka wymagają PIN-u"
+                                },
+                            smallSubtitle = true,
+                            onClick = {
+                                viewModel.setAlertData(
+                                    SettingAlertState(
+                                        title = "PIN sterowania w LAN",
+                                        message = "Zostaw puste, aby wyłączyć. Przydatne w akademiku, hotelu lub na publicznym Wi-Fi.",
+                                        textField =
+                                            SettingAlertState.TextFieldData(
+                                                label = "PIN (puste = wyłączony)",
+                                                value = lanPinText,
+                                            ),
+                                        confirm =
+                                            runBlocking { getString(Res.string.save) } to { state ->
+                                                val cleaned = state.textField?.value?.trim().orEmpty().take(16)
+                                                setLocalLanHandoffPin(cleaned)
+                                                coroutineScope.launch {
+                                                    settingsDataStore.putString(LAN_HANDOFF_PIN_PREF_KEY, cleaned)
+                                                }
+                                            },
+                                        dismiss = runBlocking { getString(Res.string.cancel) },
+                                    ),
+                                )
+                            },
+                        )
                     }
                     if (getPlatform() == Platform.Android) {
                         SettingItem(
@@ -2437,8 +2507,13 @@ fun SettingScreen(
                     )
                     SettingItem(
                         title = stringResource(Res.string.enable_rich_presence),
-                        subtitle = stringResource(Res.string.rich_presence_info),
-                        switch = (richPresenceEnabled to { viewModel.setDiscordRichPresenceEnabled(it) }),
+                        subtitle =
+                            if (discordLoggedIn) {
+                                stringResource(Res.string.rich_presence_info)
+                            } else {
+                                "Wymagane zalogowanie do Discorda (brak ważnego tokenu)"
+                            },
+                        switch = ((discordLoggedIn && richPresenceEnabled) to { viewModel.setDiscordRichPresenceEnabled(it) }),
                         isEnable = discordLoggedIn,
                     )
                 }

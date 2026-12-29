@@ -191,7 +191,7 @@ All devices must be on the **same Wi-Fi / LAN**.
 - **"Playing on `<PC>`" banner not showing on phone:** Make sure the track is actively playing (not paused), Windows Wi-Fi is set to **`Private`**, and TCP/UDP ports `48517` & `48522` are allowed in the firewall.
 - **`A migration from 29 to 28 was required but not found`:** An older v28 build was opened on a v29 database. Reinstall the latest build from this release (data is preserved).
 - **Discord Rich Presence not connecting (`4004`):** The saved Discord user token is empty, expired, or revoked (this build does not ship a `DISCORD_CLIENT_ID` OAuth app; it uses `kizzy` token auth). Log out and sign in to Discord again on your phone, verify *Share activity* is enabled in Discord settings, then sync to your PC via `Library sync`.
-- **APK signing notice:** APKs in this folder are signed with a local debug keystore (`debug.keystore`). Before publishing officially, sign the `*-unsigned.apk` outputs with your own **release keystore** and never commit `.jks`/`.keystore` files, passwords, or API keys.
+- **APK signing notice:** APKs in this release are signed with the maintainer's dedicated RSA-4096 release key (`CN=bartix643, OU=SimpMusic-Modified, O=Bartix64312, C=PL`, SHA-256: `a19fa452e7f10b76f383c7b40d071fb75c97ba21c0f5880692abec1dcd9a013c`). If you are upgrading from an earlier `debug.keystore`-signed build, back up your data first (Settings → Backup or Library Sync), uninstall the old APK once, install the new one, and restore your backup. Future updates signed with this key will install seamlessly in-place.
 - **Verify checksums:**
   ```bash
   sha256sum -c SHA256SUMS.txt
