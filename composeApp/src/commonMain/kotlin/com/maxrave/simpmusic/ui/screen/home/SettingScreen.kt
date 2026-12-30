@@ -126,6 +126,7 @@ import com.maxrave.simpmusic.expect.setAppIcon
 import com.maxrave.simpmusic.expect.ui.DesktopMiniPlayerClearance
 import com.maxrave.simpmusic.expect.ui.LibrarySyncDialog
 import com.maxrave.simpmusic.expect.ui.LoginSyncDialog
+import com.maxrave.simpmusic.expect.ui.TvBackupPickerDialog
 import com.maxrave.simpmusic.expect.ui.VerticalScrollBar
 import com.maxrave.simpmusic.expect.ui.syncedAgo
 import com.maxrave.simpmusic.expect.ui.filePickerResult
@@ -569,6 +570,22 @@ fun SettingScreen(
                 viewModel.restore(it.toKmpUri())
             }
         }
+    var showTvBackupPicker by remember { mutableStateOf(false) }
+    if (showTvBackupPicker) {
+        TvBackupPickerDialog(
+            onSelectUri = { uriString ->
+                showTvBackupPicker = false
+                viewModel.restore(com.eygraber.uri.Uri.parse(uriString))
+            },
+            onSystemPicker = {
+                showTvBackupPicker = false
+                coroutineScope.launch {
+                    runCatching { restoreLauncher.launch() }
+                }
+            },
+            onDismiss = { showTvBackupPicker = false },
+        )
+    }
 
     // Import playlists converted on the web. filePickerResult offers every file type, because a
     // converted .json arrives with whatever MIME its source assigned it, and an application/json
@@ -3088,8 +3105,12 @@ fun SettingScreen(
                         title = stringResource(Res.string.restore_your_data),
                         subtitle = stringResource(Res.string.restore_your_saved_data),
                         onClick = {
-                            coroutineScope.launch {
-                                restoreLauncher.launch()
+                            if (isTv) {
+                                showTvBackupPicker = true
+                            } else {
+                                coroutineScope.launch {
+                                    restoreLauncher.launch()
+                                }
                             }
                         },
                     )

@@ -105,7 +105,15 @@ actual suspend fun restoreNative(
     getData: () -> Unit,
 ) {
     val application: Context = getKoin().get()
-    application.applicationContext.contentResolver.openInputStream(uri.toAndroidUri())?.use {
+    val androidUri = uri.toAndroidUri()
+    val rawStream =
+        if (androidUri.scheme == "file" && !androidUri.path.isNullOrBlank()) {
+            FileInputStream(File(androidUri.path!!))
+        } else {
+            application.applicationContext.contentResolver.openInputStream(androidUri)
+        } ?: error("Cannot open backup stream for $uri")
+    var restoredEntries = 0
+    rawStream.use {
         it.zipInputStream().use { inputStream ->
             var entry =
                 try {
@@ -120,11 +128,14 @@ actual suspend fun restoreNative(
                 Logger.d("BackupRestore", "Processing entry: ${entry.name}")
                 when {
                     entry.name == "$SETTINGS_FILENAME.preferences_pb" -> {
-                        (application.filesDir / "datastore" / "$SETTINGS_FILENAME.preferences_pb")
+                        val target = application.filesDir / "datastore" / "$SETTINGS_FILENAME.preferences_pb"
+                        target.parentFile?.mkdirs()
+                        target
                             .outputStream()
                             .use { outputStream ->
                                 inputStream.copyTo(outputStream)
                             }
+                        restoredEntries++
                     }
 
                     entry.name == DB_NAME -> {
@@ -132,15 +143,24 @@ actual suspend fun restoreNative(
                             commonRepository.databaseDaoCheckpoint()
                             commonRepository.closeDatabase()
                         }
-                        FileOutputStream(commonRepository.getDatabasePath()).use { outputStream ->
+                        val dbPath = commonRepository.getDatabasePath()
+                        val dbFile = File(dbPath)
+                        dbFile.parentFile?.mkdirs()
+                        File("$dbPath-wal").delete()
+                        File("$dbPath-shm").delete()
+                        FileOutputStream(dbFile).use { outputStream ->
                             inputStream.copyTo(outputStream)
                         }
+                        restoredEntries++
                     }
 
                     entry.name == EXOPLAYER_DB_NAME -> {
-                        FileOutputStream(application.getDatabasePath(EXOPLAYER_DB_NAME)).use { outputStream ->
+                        val exoDbFile = application.getDatabasePath(EXOPLAYER_DB_NAME)
+                        exoDbFile.parentFile?.mkdirs()
+                        FileOutputStream(exoDbFile).use { outputStream ->
                             inputStream.copyTo(outputStream)
                         }
+                        restoredEntries++
                     }
 
                     entry.name.startsWith("$DOWNLOAD_EXOPLAYER_FOLDER/") -> {
@@ -157,6 +177,7 @@ actual suspend fun restoreNative(
                             downloadFolderCleared = true
                         }
                         restoreFolder(entry.name, inputStream, "download")
+                        restoredEntries++
                     }
 
                     else -> {
@@ -167,6 +188,7 @@ actual suspend fun restoreNative(
             }
         }
     }
+    check(restoredEntries > 0) { "Backup archive contained no restorable entries" }
     // Final debug check
     val downloadFolder = application.filesDir / DOWNLOAD_EXOPLAYER_FOLDER
     Logger.d("BackupRestore", "=== RESTORE: Download folder contents AFTER RESTORE ===")
