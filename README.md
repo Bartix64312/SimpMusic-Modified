@@ -17,10 +17,10 @@
 
 | File | Platform / Device | Architecture | Size |
 | --- | --- | --- | --- |
-| `SimpMusic-Smartphone-2.9.0-arm64-v8a.apk` | Android Smartphones | `arm64-v8a` | 29.92 MB |
-| `SimpMusic-TV-2.9.0-armeabi-v7a.apk` | Android TV / Google TV / TV Stick | `armeabi-v7a` | 29.88 MB |
-| `SimpMusic-Universal-2.9.0.apk` | Android + Android TV (universal) | `armeabi-v7a` + `arm64-v8a` | 56.61 MB |
-| `SimpMusic-Windows-2.9.0-x64.zip` | Windows 10/11 (portable) | `x64` (`SimpMusic.exe` + `JRE 21` + `libmpv-2.dll`) | 224.86 MB |
+| `SimpMusic-Smartphone-2.9.0-arm64-v8a.apk` | Android Smartphones | `arm64-v8a` | 29.94 MB |
+| `SimpMusic-TV-2.9.0-armeabi-v7a.apk` | Android TV / Google TV / TV Stick | `armeabi-v7a` | 29.90 MB |
+| `SimpMusic-Universal-2.9.0.apk` | Android + Android TV (universal) | `armeabi-v7a` + `arm64-v8a` | 56.63 MB |
+| `SimpMusic-Windows-2.9.0-x64.zip` | Windows 10/11 (portable) | `x64` (`SimpMusic.exe` + `JRE 21` + `libmpv-2.dll`) | 225.01 MB |
 | `SimpMusic-Linux-2.9.0-amd64.deb` | Debian / Ubuntu / Mint / Pop!_OS | `amd64` (`.deb` installer) | 170.43 MB |
 | `SimpMusic-Linux-2.9.0-x64.tar.gz` | Linux (any distro, portable) | `x64` (`JRE 21` + `libmpv.so.2` + `libskiko`) | 196.23 MB |
 
@@ -44,10 +44,21 @@ File integrity checksums: `SHA256SUMS.txt`.
 - **Android TV QR Login:** Log in to YouTube Music, Spotify, and Last.fm by scanning a QR code with your phone (with browser fallback).
 - **Multi-Device Library Sync:** Sync between phone, Android TV, Windows, and Linux — pair multiple host devices at once (`+ Add another device (QR)` and `Sync all`).
 - **Encrypted Account & AI Key Transfer (AES-256-GCM):** Securely pull **YouTube Music, Spotify, Last.fm, Discord (+ Rich Presence)**, and your **AI API key / translation settings** across paired devices.
-- **LAN Playback Handoff & Remote Queue (`LanHandoff`, port `48522`):**
+- **LAN Playback Handoff, Remote Queue & Volume (`LanHandoff`, port `48522`):**
   - See what is playing on other devices (*"Playing on `<device>`"* banner), control playback remotely, and hand off tracks directly in-process without launching a duplicate window.
   - **Remote Add to Queue (`POST /v1/queue`):** From the `⋮` song menu or the Cast/audio output sheet on your phone, send any track straight into the TV's or PC's FIFO queue without interrupting what is currently playing there (if the receiver's queue is empty, it starts playing immediately).
+  - **Remote Queue Viewer/Editor & Volume (`GET /v1/queue`, `POST /v1/queue/{remove,move,play}`, `GET/POST /v1/volume`):** Open the queue & volume sheet from the *"Playing on `<device>`"* banner or the Cast sheet to adjust TV/PC volume (`0–100%`), jump to a track, reorder, or remove items from the couch.
+  - **Optional LAN Control PIN:** Off by default on home Wi-Fi; enable under **Settings → Playback** (e.g. for dorms/hotels). Enforced with constant-time `MessageDigest.isEqual` and a 60 s lockout after 5 failed attempts.
+- **Party / Jam Session Mode (QR, port `48525`):** Launch from **Settings → Playback** on Android TV/phone — friends scan the QR code with any phone camera (no app install required), search YouTube Music, and queue songs onto the host with a **5 songs / 5 min per-IP limit**.
+- **Android TV Ambient Screensaver:** Activates after 90 s of idle time while playing on TV (toggleable in **Settings → Playback**), displaying a clock, blurred cover backdrop, cover art, title/artist, active synced lyric line, and progress bar with gentle OLED pixel-shift drift.
+- **Android TV Voice Search:** Microphone button beside the search bar on Android TV backed by `RecognizerIntent`.
+- **Discord Token Sanitization & UX:** Strips quotes, `Bearer ` prefix, and whitespace when saving/syncing Discord tokens, and shows a clear status when Rich Presence is enabled without a valid token.
+- **OWASP Mobile Top 10:2024 Hardening:**
+  - **Android Keystore AES-256-GCM (`SecretBox`):** Encrypts stored YouTube cookies, Spotify `sp_dc` / personal token, Gemini AI key, Discord token/session, Last.fm session key, and Library Sync pairing keys at rest on Android/TV (backward-compatible with legacy plaintext values).
+  - **Network & server hardening:** LAN-only IP enforcement, browser CSRF (`Origin` header) rejection, strict `videoId` regex & payload/rate limits on `LanHandoff`, no wildcard CORS on `TvQrLogin`/`TvPairHelper`/`JamSession`, constant-time token checks with 60 s lockout, safe `JSONObject` serialization, `Cache-Control: no-store` / `X-Content-Type-Options: nosniff` / `X-Frame-Options: DENY`.
+  - **Platform hardening:** `android:allowBackup="false"` + `full_backup_content.xml` (Android 8–11), `http://` → `https://` upgrades for external APIs/thumbnails, R8 stripping of `Log.v`/`d`/`i` in release builds.
 - **AI Lyrics Translation:** Updated default Gemini model **`gemini-3.1-flash-lite`**, automatic stripping of whitespace/newlines from pasted API keys, and automatic AI fallback after community lyrics `404`.
+- **Own Updater, CI & Dependabot:** In-app update checker points to `Bartix64312/SimpMusic-Modified/releases/latest`, plus `.github/workflows/build-modified-release.yml` and `.github/dependabot.yml`.
 - **Android 17 (SDK 37) Stability Fix:** Fixed `PendingIntent` crash in `SimpleMediaService`.
 - **Linux Native Library Fix:** Removed `LD_LIBRARY_PATH` shadowing and bundled core OS libraries (`libsystemd.so.0`, `libdbus-1.so.3`, `libcap.so.2`, `libapparmor.so.1`, `libbz2.so.1.0`, `libzstd.so.1`, `liblz4.so.1`, `libgcrypt.so.20`, `libbsd.so.0`, `libmd.so.0`, `libcrypto.so.3`, `libssl.so.3`) from `resources/lib/` so `libnucleus_notification_linux.so` and `libmpv.so.2` cleanly use the host system libraries (fixing the `LIBSYSTEMD_251 not found` crash).
 
@@ -104,10 +115,10 @@ Make sure your home Wi-Fi profile is set to **`Private`** (Windows blocks inboun
 ```powershell
 # Run PowerShell as Administrator
 Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private
-New-NetFirewallRule -DisplayName "SimpMusic Sync TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 48517,48522 -Profile Private
+New-NetFirewallRule -DisplayName "SimpMusic Sync TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 48517,48522,48525 -Profile Private
 New-NetFirewallRule -DisplayName "SimpMusic Sync UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 48517,48522 -Profile Private
 ```
-*(Port `48517` = Library Sync; port `48522` = `LanHandoff` playback banner, handoff, and remote queue.)*
+*(Port `48517` = Library Sync; port `48522` = `LanHandoff` playback banner, handoff, remote queue & volume; port `48525` = Party/Jam Session QR web UI.)*
 
 ### 5. Linux (x64 / amd64)
 Packages include bundled **Eclipse Temurin JRE 21**, **`libskiko-linux-x64.so`**, and **`libmpv.so.2`** (core OS libraries are resolved from your host system).
