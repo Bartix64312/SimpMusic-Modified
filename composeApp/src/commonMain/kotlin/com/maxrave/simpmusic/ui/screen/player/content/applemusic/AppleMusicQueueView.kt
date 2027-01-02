@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,8 +60,18 @@ import com.maxrave.domain.mediaservice.handler.RepeatState
 import com.maxrave.simpmusic.expect.ui.DeviceVolumeController
 import com.maxrave.simpmusic.expect.ui.VerticalScrollBar
 import com.maxrave.simpmusic.ui.component.DraggableItem
+import com.maxrave.simpmusic.ui.component.QueueEditHeaderButton
+import com.maxrave.simpmusic.ui.component.QueueMultiSelectBar
+import com.maxrave.simpmusic.ui.component.QueueSelectCheckbox
+import com.maxrave.simpmusic.ui.component.QueueUndoBanner
+import com.maxrave.simpmusic.ui.component.QueueUndoState
+import com.maxrave.simpmusic.ui.component.RemovedQueueEntry
 import com.maxrave.simpmusic.ui.component.SongFullWidthItems
+import com.maxrave.simpmusic.ui.component.SwipeToRemoveQueueRow
+import com.maxrave.simpmusic.ui.component.moveQueueEntriesToPlayNext
 import com.maxrave.simpmusic.ui.component.rememberDragDropState
+import com.maxrave.simpmusic.ui.component.removeQueueEntries
+import com.maxrave.simpmusic.ui.component.restoreRemovedQueueEntries
 import com.maxrave.simpmusic.ui.icon.Info
 import com.maxrave.simpmusic.ui.icon.PlaylistAdd
 import com.maxrave.simpmusic.ui.icon.Repeat
@@ -143,6 +154,10 @@ internal fun AppleMusicQueueView(
                 "${track.videoId}#$occurrence"
             }
         }
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var undoState by remember { mutableStateOf<QueueUndoState?>(null) }
+    var nextUndoId by remember { mutableLongStateOf(1L) }
 
     Column(modifier = modifier.fillMaxSize()) {
         // statusBars + 20dp, not a bare status-bar offset: the grabber that
@@ -168,8 +183,56 @@ internal fun AppleMusicQueueView(
             typography = typography,
             activePillContainer = activePillContainer,
             activePillContent = activePillContent,
+            isSelectionMode = isSelectionMode,
+            onToggleSelectionMode = {
+                isSelectionMode = !isSelectionMode
+                if (!isSelectionMode) selectedKeys = emptySet()
+            },
             modifier = Modifier.padding(bottom = 8.dp),
         )
+        if (isSelectionMode) {
+            val upcomingEntries =
+                upcoming.map { item ->
+                    RemovedQueueEntry(item.index, item.value)
+                }
+            val allKeys =
+                upcoming.map { item ->
+                    rowKeys.getOrElse(item.index) { item.value.videoId }
+                }.toSet()
+            val selectedEntries =
+                upcoming.mapNotNull { item ->
+                    val k = rowKeys.getOrElse(item.index) { item.value.videoId }
+                    if (k in selectedKeys) RemovedQueueEntry(item.index, item.value) else null
+                }
+            QueueMultiSelectBar(
+                selectedCount = selectedEntries.size,
+                allSelected = allKeys.isNotEmpty() && selectedEntries.size >= upcomingEntries.size,
+                onToggleSelectAll = {
+                    selectedKeys = if (selectedEntries.size >= upcomingEntries.size) emptySet() else allKeys
+                },
+                onPlayNextSelected = {
+                    coroutineScope.launch {
+                        moveQueueEntriesToPlayNext(musicServiceHandler, selectedEntries)
+                        selectedKeys = emptySet()
+                        isSelectionMode = false
+                    }
+                },
+                onRemoveSelected = {
+                    coroutineScope.launch {
+                        val removed = removeQueueEntries(musicServiceHandler, selectedEntries)
+                        if (removed.isNotEmpty()) {
+                            undoState = QueueUndoState(removed, nextUndoId++)
+                        }
+                        selectedKeys = emptySet()
+                        isSelectionMode = false
+                    }
+                },
+                onCancel = {
+                    selectedKeys = emptySet()
+                    isSelectionMode = false
+                },
+            )
+        }
 
         val lazyListState = rememberLazyListState()
         // rememberDragDropState stores this lambda in remember(lazyListState), so it is frozen at
@@ -224,7 +287,8 @@ internal fun AppleMusicQueueView(
                 modifier =
                     Modifier
                         .fillMaxSize()
-                        .pointerInput(Unit) {
+                        .pointerInput(isSelectionMode) {
+                            if (isSelectionMode) return@pointerInput
                             detectDragGesturesAfterLongPress(
                                 onDrag = { change, dragOffset ->
                                     change.consume()
@@ -268,31 +332,95 @@ internal fun AppleMusicQueueView(
                     // uses this; only the drag gesture below uses localIndex, because that one is
                     // genuinely about position within the visible list.
                     val queueIndex = item.index
+                    val rowKey = rowKeys.getOrElse(queueIndex) { track.videoId }
+                    val isSelected = rowKey in selectedKeys
                     DraggableItem(
                         dragDropState = dragDropState,
                         index = localIndex,
                         modifier = Modifier,
                     ) { _ ->
-                        // Owner's call: the OLD queue sheet's row component, verbatim — no bespoke
-                        // row. Long-press-drag reorders (list-level gesture above); ⋯ opens the
-                        // full song sheet with the queue's own rows, hosted by the player screen.
-                        SongFullWidthItems(
-                            track = track,
-                            isPlaying = false,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClickListener = { videoId ->
-                                if (videoId == track.videoId) actions.onSeekToQueueIndex(queueIndex)
+                        SwipeToRemoveQueueRow(
+                            enabled = !isSelectionMode && dragDropState.currentIndexOfDraggedItem == null,
+                            onRemove = {
+                                coroutineScope.launch {
+                                    val live =
+                                        musicServiceHandler.queueData.value
+                                            ?.data
+                                            ?.listTracks
+                                            ?.getOrNull(queueIndex)
+                                    if (live != null && live.videoId == track.videoId) {
+                                        val removed =
+                                            removeQueueEntries(
+                                                musicServiceHandler,
+                                                listOf(RemovedQueueEntry(queueIndex, track)),
+                                            )
+                                        if (removed.isNotEmpty()) {
+                                            undoState = QueueUndoState(removed, nextUndoId++)
+                                        }
+                                    }
+                                }
                             },
-                            onMoreClickListener = {
-                                actions.onQueueItemMore(queueIndex, track)
-                            },
-                        )
+                        ) {
+                            Row(
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            if (isSelectionMode && isSelected) {
+                                                Color(0xFFFF4081).copy(alpha = 0.16f)
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                        ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isSelectionMode) {
+                                    QueueSelectCheckbox(
+                                        selected = isSelected,
+                                        modifier = Modifier.padding(start = 16.dp),
+                                    )
+                                }
+                                SongFullWidthItems(
+                                    track = track,
+                                    isPlaying = false,
+                                    modifier = Modifier.weight(1f),
+                                    onClickListener = { videoId ->
+                                        if (isSelectionMode) {
+                                            selectedKeys = if (isSelected) selectedKeys - rowKey else selectedKeys + rowKey
+                                        } else if (videoId == track.videoId) {
+                                            actions.onSeekToQueueIndex(queueIndex)
+                                        }
+                                    },
+                                    onMoreClickListener =
+                                        if (isSelectionMode) {
+                                            null
+                                        } else {
+                                            { actions.onQueueItemMore(queueIndex, track) }
+                                        },
+                                )
+                            }
+                        }
                     }
                 }
             }
             VerticalScrollBar(
                 scrollState = lazyListState,
                 modifier = Modifier.padding(top = QUEUE_TOP_FADE, bottom = QUEUE_BOTTOM_FADE),
+            )
+            QueueUndoBanner(
+                undoState = undoState,
+                onUndo = {
+                    val toRestore = undoState?.entries.orEmpty()
+                    undoState = null
+                    coroutineScope.launch {
+                        restoreRemovedQueueEntries(musicServiceHandler, toRestore)
+                    }
+                },
+                onDismiss = { undoState = null },
+                modifier =
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 8.dp),
             )
         }
 
@@ -397,6 +525,8 @@ private fun AppleMusicContinuePlayingHeader(
     typography: AppleMusicTypography,
     activePillContainer: Color,
     activePillContent: Color,
+    isSelectionMode: Boolean,
+    onToggleSelectionMode: () -> Unit,
     modifier: Modifier = Modifier,
     musicServiceHandler: MediaPlayerHandler = koinInject(),
 ) {
@@ -429,6 +559,11 @@ private fun AppleMusicContinuePlayingHeader(
                     )
                 }
             }
+            QueueEditHeaderButton(
+                isSelectionMode = isSelectionMode,
+                onToggle = onToggleSelectionMode,
+                modifier = Modifier.padding(end = 8.dp),
+            )
             // The switch needs its own label, exactly like the queue sheet's — unlabelled it
             // reads as a mystery toggle.
             Text(

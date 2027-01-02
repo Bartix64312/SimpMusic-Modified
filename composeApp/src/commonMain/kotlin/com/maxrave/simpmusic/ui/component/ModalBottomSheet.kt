@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -83,6 +84,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -1012,6 +1014,10 @@ fun QueueBottomSheet(
     var overscrollJob by remember { mutableStateOf<Job?>(null) }
     // The row whose ⋯ was tapped, as its queue position and the track that was there.
     var moreFor by remember { mutableStateOf<Pair<Int, Track>?>(null) }
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var undoState by remember { mutableStateOf<QueueUndoState?>(null) }
+    var nextUndoId by remember { mutableLongStateOf(1L) }
     val screenDataState by sharedViewModel.nowPlayingScreenData.collectAsStateWithLifecycle()
     val songEntity by sharedViewModel.nowPlayingState.map { it?.songEntity }.collectAsState(null)
     val queueData by musicServiceHandler.queueData.collectAsStateWithLifecycle()
@@ -1068,6 +1074,9 @@ fun QueueBottomSheet(
             navController = navController,
             song = track.toSongEntity(),
             queuePosition = QueuePosition(index, track.videoId),
+            onQueueRemoved = { removedIdx, removedTrack ->
+                undoState = QueueUndoState(listOf(RemovedQueueEntry(removedIdx, removedTrack)), nextUndoId++)
+            },
             onNavigateToOtherScreen = onNavigateToOtherScreen,
         )
     }
@@ -1179,14 +1188,22 @@ fun QueueBottomSheet(
                             style = typo().titleMedium,
                             modifier =
                                 Modifier
-                                    .padding(horizontal = 20.dp)
+                                    .padding(start = 20.dp, end = 8.dp)
                                     .weight(1f),
+                        )
+                        QueueEditHeaderButton(
+                            isSelectionMode = isSelectionMode,
+                            onToggle = {
+                                isSelectionMode = !isSelectionMode
+                                if (!isSelectionMode) selectedKeys = emptySet()
+                            },
+                            modifier = Modifier.padding(end = 6.dp),
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = stringResource(Res.string.endless_queue),
                                 style = typo().bodySmall,
-                                modifier = Modifier.padding(horizontal = 10.dp),
+                                modifier = Modifier.padding(horizontal = 6.dp),
                             )
                             Switch(
                                 checked = endlessQueueEnable,
@@ -1203,7 +1220,6 @@ fun QueueBottomSheet(
                             Spacer(modifier = Modifier.width(10.dp))
                         }
                     }
-                    Spacer(modifier = Modifier.height(10.dp))
                     val queueRowKeys =
                         remember(queue) {
                             val seen = HashMap<String, Int>(queue.size)
@@ -1213,14 +1229,53 @@ fun QueueBottomSheet(
                                 "${track.videoId}#$occurrence"
                             }
                         }
-                    // Wraps the list so the Desktop scrollbar can lie over its right edge; sized by the list alone.
-                    Box {
+                    if (isSelectionMode) {
+                        val allKeys = remember(queueRowKeys) { queueRowKeys.toSet() }
+                        val selectedEntries =
+                            queue.mapIndexedNotNull { idx, track ->
+                                val key = queueRowKeys.getOrElse(idx) { track.videoId }
+                                if (key in selectedKeys) RemovedQueueEntry(idx, track) else null
+                            }
+                        QueueMultiSelectBar(
+                            selectedCount = selectedEntries.size,
+                            allSelected = allKeys.isNotEmpty() && selectedKeys.size >= allKeys.size,
+                            onToggleSelectAll = {
+                                selectedKeys = if (selectedKeys.size >= allKeys.size) emptySet() else allKeys
+                            },
+                            onPlayNextSelected = {
+                                coroutineScope.launch {
+                                    moveQueueEntriesToPlayNext(musicServiceHandler, selectedEntries)
+                                    selectedKeys = emptySet()
+                                    isSelectionMode = false
+                                }
+                            },
+                            onRemoveSelected = {
+                                coroutineScope.launch {
+                                    val removed = removeQueueEntries(musicServiceHandler, selectedEntries)
+                                    if (removed.isNotEmpty()) {
+                                        undoState = QueueUndoState(removed, nextUndoId++)
+                                    }
+                                    selectedKeys = emptySet()
+                                    isSelectionMode = false
+                                }
+                            },
+                            onCancel = {
+                                selectedKeys = emptySet()
+                                isSelectionMode = false
+                            },
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    // Wraps the list so the Desktop scrollbar and Undo banner can overlay cleanly.
+                    Box(modifier = Modifier.weight(1f)) {
                         LazyColumn(
                             horizontalAlignment = Alignment.Start,
                             state = lazyListState,
                             modifier =
                                 Modifier
-                                    .pointerInput(Unit) {
+                                    .fillMaxHeight()
+                                    .pointerInput(isSelectionMode) {
+                                        if (isSelectionMode) return@pointerInput
                                         detectDragGesturesAfterLongPress(
                                             onDrag = { change, offset ->
                                                 Logger.d("QueueBottomSheet", "onDrag $offset")
@@ -1272,31 +1327,72 @@ fun QueueBottomSheet(
                                 key = { i, t -> queueRowKeys.getOrElse(i) { t.videoId } },
                             ) { index, track ->
                                 if (index != -1) {
+                                    val rowKey = queueRowKeys.getOrElse(index) { track.videoId }
+                                    val isSelected = rowKey in selectedKeys
                                     DraggableItem(
                                         dragDropState = dragDropState,
                                         index = index,
                                         modifier = Modifier,
                                     ) { _ ->
-                                        SongFullWidthItems(
-                                            track = track,
-                                            isPlaying = track.videoId == songEntity?.videoId,
-                                            modifier =
-                                                Modifier
-                                                    .fillMaxWidth(),
-                                            onClickListener = { videoId ->
-                                                if (videoId == track.videoId) {
-                                                    musicServiceHandler.playMediaItemInMediaSource(index)
+                                        SwipeToRemoveQueueRow(
+                                            enabled = !isSelectionMode && dragDropState.currentIndexOfDraggedItem == null,
+                                            onRemove = {
+                                                coroutineScope.launch {
+                                                    val current = queue.getOrNull(index)
+                                                    if (current != null && current.videoId == track.videoId) {
+                                                        val removed = removeQueueEntries(musicServiceHandler, listOf(RemovedQueueEntry(index, track)))
+                                                        if (removed.isNotEmpty()) {
+                                                            undoState = QueueUndoState(removed, nextUndoId++)
+                                                        }
+                                                    }
                                                 }
                                             },
-                                            onMoreClickListener = {
-                                                showQueueItemBottomSheet(index)
-                                            },
-                                            onAddToQueue = {
-                                                sharedViewModel.addListToQueue(
-                                                    arrayListOf(track),
+                                        ) {
+                                            Row(
+                                                modifier =
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .background(
+                                                            if (isSelectionMode && isSelected) {
+                                                                Color(0xFFFF4081).copy(alpha = 0.14f)
+                                                            } else {
+                                                                rememberSurfaceDarkColors().container
+                                                            },
+                                                        ),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                if (isSelectionMode) {
+                                                    QueueSelectCheckbox(
+                                                        selected = isSelected,
+                                                        modifier = Modifier.padding(start = 16.dp),
+                                                    )
+                                                }
+                                                SongFullWidthItems(
+                                                    track = track,
+                                                    isPlaying = track.videoId == songEntity?.videoId,
+                                                    modifier = Modifier.weight(1f),
+                                                    onClickListener = { videoId ->
+                                                        if (isSelectionMode) {
+                                                            selectedKeys = if (isSelected) selectedKeys - rowKey else selectedKeys + rowKey
+                                                        } else if (videoId == track.videoId) {
+                                                            musicServiceHandler.playMediaItemInMediaSource(index)
+                                                        }
+                                                    },
+                                                    onMoreClickListener =
+                                                        if (isSelectionMode) {
+                                                            null
+                                                        } else {
+                                                            { showQueueItemBottomSheet(index) }
+                                                        },
+                                                    onAddToQueue =
+                                                        if (isSelectionMode) {
+                                                            null
+                                                        } else {
+                                                            { sharedViewModel.addListToQueue(arrayListOf(track)) }
+                                                        },
                                                 )
-                                            },
-                                        )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1317,6 +1413,21 @@ fun QueueBottomSheet(
                         VerticalScrollBar(
                             scrollState = lazyListState,
                             modifier = Modifier.matchParentSize(),
+                        )
+                        QueueUndoBanner(
+                            undoState = undoState,
+                            onUndo = {
+                                val toRestore = undoState?.entries.orEmpty()
+                                undoState = null
+                                coroutineScope.launch {
+                                    restoreRemovedQueueEntries(musicServiceHandler, toRestore)
+                                }
+                            },
+                            onDismiss = { undoState = null },
+                            modifier =
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .navigationBarsPadding(),
                         )
                     }
                 }
@@ -1349,6 +1460,7 @@ enum class YouTubeDislikeState {
 private fun QueueItemActions(
     position: QueuePosition,
     onDone: () -> Unit,
+    onRemoved: ((Int, Track) -> Unit)? = null,
     musicServiceHandler: MediaPlayerHandler = koinInject<MediaPlayerHandler>(),
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -1386,7 +1498,15 @@ private fun QueueItemActions(
         }
     }
     ActionButton(icon = SimpIcons.Delete, text = Res.string.delete_from_queue) {
-        act { musicServiceHandler.removeMediaItem(index) }
+        act {
+            val removedTrack =
+                musicServiceHandler.queueData.value
+                    ?.data
+                    ?.listTracks
+                    ?.getOrNull(index)
+            musicServiceHandler.removeMediaItem(index)
+            if (removedTrack != null) onRemoved?.invoke(index, removedTrack)
+        }
     }
 }
 
@@ -1410,6 +1530,8 @@ fun NowPlayingBottomSheet(
     onDeleteLyrics: (() -> Unit)? = null,
     /** Set when opened from a queue row: adds that row's move and delete actions at the top. */
     queuePosition: QueuePosition? = null,
+    /** Called after a queue row is deleted from this sheet, so the host can offer Undo. */
+    onQueueRemoved: ((Int, Track) -> Unit)? = null,
     /**
      * The now-playing track's YouTube dislike state, set only by the Now Playing screen (where the
      * rating is fetched) and only while signed in to YouTube; null hides the Dislike action.
@@ -1711,7 +1833,11 @@ fun NowPlayingBottomSheet(
                                 .connectArtists(),
                     )
                     if (queuePosition != null) {
-                        QueueItemActions(position = queuePosition, onDone = hideModalBottomSheet)
+                        QueueItemActions(
+                            position = queuePosition,
+                            onDone = hideModalBottomSheet,
+                            onRemoved = onQueueRemoved,
+                        )
                     }
                     Crossfade(targetState = onDelete != null) {
                         if (it) {

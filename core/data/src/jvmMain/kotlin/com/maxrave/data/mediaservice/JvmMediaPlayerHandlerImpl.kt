@@ -2344,6 +2344,59 @@ class JvmMediaPlayerHandlerImpl(
 
     override suspend fun addToQueueAfterManual(track: Track) = insertQueuedTrack(track, afterManual = true)
 
+    override suspend fun restoreTrackAt(
+        track: Track,
+        index: Int,
+    ) {
+        var thumbUrl =
+            track.thumbnails?.lastOrNull()?.url
+                ?: "https://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
+        thumbUrl = Regex("=w\\d+-h\\d+").replace(thumbUrl, "=w544-h544")
+        val artistName: String =
+            track.artists
+                .toListName()
+                .connectArtists()
+                .ifBlank { "Various Artists" }
+        val isSong =
+            (
+                track.thumbnails?.lastOrNull()?.height != 0 &&
+                    track.thumbnails?.lastOrNull()?.height == track.thumbnails?.lastOrNull()?.width &&
+                    track.thumbnails?.lastOrNull()?.height != null
+            ) &&
+                (
+                    !thumbUrl.contains("hq720") &&
+                        !thumbUrl.contains("maxresdefault") &&
+                        !thumbUrl.contains("sddefault")
+                )
+        val queueSize = queueData.value.data.listTracks.size
+        val targetIndex = index.coerceIn(0, queueSize)
+        val mediaItem =
+            GenericMediaItem(
+                mediaId = track.videoId,
+                uri = track.videoId,
+                metadata =
+                    GenericMediaMetadata(
+                        title = track.title,
+                        artist = artistName,
+                        albumTitle = track.album?.name,
+                        artworkUri = thumbUrl,
+                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                    ),
+                customCacheKey = track.videoId,
+            )
+        addMediaItemNotSet(mediaItem, targetIndex)
+        _queueData.update { state ->
+            val tracks = state.data.listTracks.toMutableList()
+            tracks.add(targetIndex.coerceIn(0, tracks.size), track)
+            state.copy(
+                data = state.data.copy(listTracks = tracks),
+                queueState = QueueData.StateSource.STATE_INITIALIZED,
+            )
+        }
+        _currentSongIndex.value = player.currentMediaItemIndex
+        reorderShuffledQueue(player.getCurrentMediaTimeLine())
+    }
+
     override fun clearUpcomingAutoQueue() {
         val currentIdx = player.currentMediaItemIndex
         val listTracks = queueData.value.data.listTracks

@@ -131,6 +131,12 @@ interface MediaPlayerHandler {
     /** Inserts [track] after already-queued tracks (FIFO) and before trailing auto-generated Radio/Mix tracks. */
     suspend fun addToQueueAfterManual(track: Track) = playNext(track)
 
+    /** Re-inserts a removed [track] back at [index] (used for Undo in queue views). */
+    suspend fun restoreTrackAt(
+        track: Track,
+        index: Int,
+    ) = playNext(track)
+
     /** Removes trailing auto-generated Radio/Mix tracks after the current song and any manually queued tracks. */
     fun clearUpcomingAutoQueue() = Unit
 
