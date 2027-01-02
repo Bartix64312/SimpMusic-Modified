@@ -120,6 +120,7 @@ import com.maxrave.domain.utils.LocalResource
 import com.maxrave.logger.Logger
 import com.maxrave.simpmusic.Platform
 import com.maxrave.simpmusic.expect.AppIconStyle
+import com.maxrave.simpmusic.expect.InAppUpdateDialog
 import com.maxrave.simpmusic.expect.currentAppIcon
 import com.maxrave.simpmusic.expect.isTvDevice
 import com.maxrave.simpmusic.expect.setAppIcon
@@ -571,6 +572,21 @@ fun SettingScreen(
             }
         }
     var showTvBackupPicker by remember { mutableStateOf(false) }
+    var manualUpdateData by remember { mutableStateOf<com.maxrave.domain.data.model.update.UpdateData?>(null) }
+    var isFetchingManualUpdate by remember { mutableStateOf(false) }
+    val manualUpdateRepo =
+        remember {
+            org.koin.mp.KoinPlatform.getKoin().get<com.maxrave.domain.repository.UpdateRepository>()
+        }
+    manualUpdateData?.let { uData ->
+        InAppUpdateDialog(
+            updateData = uData,
+            formattedDate = uData.releaseTime?.take(10).orEmpty().ifBlank { stringResource(Res.string.unknown) },
+            title = "Pobierz / zaktualizuj SimpMusic",
+            onOpenUrl = { url -> uriHandler.openUri(url) },
+            onDismiss = { manualUpdateData = null },
+        )
+    }
     if (showTvBackupPicker) {
         TvBackupPickerDialog(
             onSelectUri = { uriString ->
@@ -3179,6 +3195,32 @@ fun SettingScreen(
                         subtitle = checkForUpdateSubtitle,
                         onClick = {
                             sharedViewModel.checkForUpdate()
+                        },
+                    )
+                    SettingItem(
+                        title = "Pobierz aplikację / aktualizację (GitHub)",
+                        subtitle =
+                            if (isFetchingManualUpdate) {
+                                "Pobieranie listy plików z GitHub..."
+                            } else {
+                                "Wybierz i zainstaluj APK (TV / telefon) lub wersję PC prosto z aplikacji"
+                            },
+                        onClick = {
+                            if (!isFetchingManualUpdate) {
+                                isFetchingManualUpdate = true
+                                coroutineScope.launch {
+                                    runCatching {
+                                        var loaded: com.maxrave.domain.data.model.update.UpdateData? = null
+                                        manualUpdateRepo.checkForGithubReleaseUpdate().collect { res ->
+                                            if (res is com.maxrave.domain.utils.Resource.Success && res.data != null) {
+                                                loaded = res.data
+                                            }
+                                        }
+                                        manualUpdateData = loaded
+                                    }
+                                    isFetchingManualUpdate = false
+                                }
+                            }
                         },
                     )
                     SettingItem(

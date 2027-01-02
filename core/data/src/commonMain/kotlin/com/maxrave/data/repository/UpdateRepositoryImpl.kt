@@ -1,5 +1,6 @@
 package com.maxrave.data.repository
 
+import com.maxrave.domain.data.model.update.UpdateAsset
 import com.maxrave.domain.data.model.update.UpdateData
 import com.maxrave.domain.repository.UpdateRepository
 import com.maxrave.domain.utils.Resource
@@ -17,12 +18,24 @@ internal class UpdateRepositoryImpl(
             youTube
                 .checkForGithubReleaseUpdate()
                 .onSuccess { response ->
+                    val assets =
+                        response.assets.orEmpty().mapNotNull { asset ->
+                            val name = asset?.name?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                            val url = asset.browserDownloadUrl?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                            UpdateAsset(
+                                name = name,
+                                downloadUrl = url,
+                                sizeBytes = (asset.size ?: 0).toLong().coerceAtLeast(0L),
+                            )
+                        }
                     emit(
                         Resource.Success(
                             UpdateData(
                                 tagName = response.tagName ?: "",
                                 releaseTime = response.publishedAt ?: "",
                                 body = response.body ?: "",
+                                htmlUrl = response.htmlUrl,
+                                assets = assets,
                             ),
                         ),
                     )
