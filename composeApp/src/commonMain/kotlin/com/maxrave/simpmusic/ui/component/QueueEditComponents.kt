@@ -74,6 +74,17 @@ data class QueueUndoState(
 
 private val QueueAccentPink = Color(0xFFFF4081)
 
+/** Formats queue size and total duration (e.g. "51 • 2h 48m" or "12 • 42m"). */
+fun formatQueueSummary(tracks: List<Track>): String {
+    if (tracks.isEmpty()) return ""
+    val totalSec = tracks.sumOf { (it.durationSeconds ?: 0).coerceAtLeast(0).toLong() }
+    if (totalSec <= 0L) return "${tracks.size}"
+    val hours = totalSec / 3600L
+    val mins = (totalSec % 3600L) / 60L
+    val duration = if (hours > 0L) "${hours}h ${mins}m" else "${mins.coerceAtLeast(1L)}m"
+    return "${tracks.size} • $duration"
+}
+
 /** Removes [entries] safely (descending index order so earlier positions never shift). */
 suspend fun removeQueueEntries(
     handler: MediaPlayerHandler,

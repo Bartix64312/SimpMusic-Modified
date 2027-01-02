@@ -68,6 +68,7 @@ import com.maxrave.simpmusic.ui.component.QueueUndoState
 import com.maxrave.simpmusic.ui.component.RemovedQueueEntry
 import com.maxrave.simpmusic.ui.component.SongFullWidthItems
 import com.maxrave.simpmusic.ui.component.SwipeToRemoveQueueRow
+import com.maxrave.simpmusic.ui.component.formatQueueSummary
 import com.maxrave.simpmusic.ui.component.moveQueueEntriesToPlayNext
 import com.maxrave.simpmusic.ui.component.rememberDragDropState
 import com.maxrave.simpmusic.ui.component.removeQueueEntries
@@ -177,12 +178,14 @@ internal fun AppleMusicQueueView(
             activePillContent = activePillContent,
             modifier = Modifier.padding(top = 4.dp, bottom = 20.dp),
         )
+        val upcomingSummary = remember(upcoming) { formatQueueSummary(upcoming.map { it.value }) }
         AppleMusicContinuePlayingHeader(
             state = state,
             dataStoreManager = dataStoreManager,
             typography = typography,
             activePillContainer = activePillContainer,
             activePillContent = activePillContent,
+            upcomingSummary = upcomingSummary,
             isSelectionMode = isSelectionMode,
             onToggleSelectionMode = {
                 isSelectionMode = !isSelectionMode
@@ -525,6 +528,7 @@ private fun AppleMusicContinuePlayingHeader(
     typography: AppleMusicTypography,
     activePillContainer: Color,
     activePillContent: Color,
+    upcomingSummary: String,
     isSelectionMode: Boolean,
     onToggleSelectionMode: () -> Unit,
     modifier: Modifier = Modifier,
@@ -545,8 +549,9 @@ private fun AppleMusicContinuePlayingHeader(
             // name (a bare radio, a restored session) simply drops the second line rather than
             // printing an empty one.
             Column(modifier = Modifier.weight(1f)) {
+                val sectionBase = stringResource(if (state.screenData.isRadioQueue) Res.string.radio_mix else Res.string.now_playing)
                 Text(
-                    text = stringResource(if (state.screenData.isRadioQueue) Res.string.radio_mix else Res.string.now_playing),
+                    text = if (upcomingSummary.isNotEmpty()) "$sectionBase • $upcomingSummary" else sectionBase,
                     style = typography.queueSectionSubtitle,
                 )
                 val source = state.screenData.playlistName

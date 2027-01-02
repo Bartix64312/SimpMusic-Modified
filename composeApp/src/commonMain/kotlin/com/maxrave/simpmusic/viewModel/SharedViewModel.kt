@@ -1332,7 +1332,7 @@ class SharedViewModel(
     private var _updateResponse = MutableStateFlow<UpdateData?>(null)
     val updateResponse: StateFlow<UpdateData?> = _updateResponse
 
-    fun checkForUpdate() {
+    fun checkForUpdate(manual: Boolean = false) {
         // Raised before the coroutine starts, so Home's launch banner, which reads it right after
         // startup, can never miss a check that is already under way but not yet marked.
         _isCheckingUpdate.value = true
@@ -1349,10 +1349,14 @@ class SharedViewModel(
                         is Resource.Success if (data != null) -> {
                             _updateResponse.value = data
                             showedUpdateDialog = true
+                            if (manual && !com.maxrave.simpmusic.utils.VersionManager.isBehind(data.tagName)) {
+                                makeToast("Masz najnowszą wersję (${com.maxrave.simpmusic.utils.VersionManager.getVersionName()})")
+                            }
                         }
 
                         else -> {
                             log("Check for update error: ${response.message}", LogLevel.WARN)
+                            if (manual) makeToast("Nie udało się sprawdzić aktualizacji")
                         }
                     }
                     _isCheckingUpdate.value = false
@@ -1364,10 +1368,14 @@ class SharedViewModel(
                         is Resource.Success if (data != null) -> {
                             _updateResponse.value = data
                             showedUpdateDialog = true
+                            if (manual && !com.maxrave.simpmusic.utils.VersionManager.isBehind(data.tagName)) {
+                                makeToast("Masz najnowszą wersję (${com.maxrave.simpmusic.utils.VersionManager.getVersionName()})")
+                            }
                         }
 
                         else -> {
                             log("Check for update error: ${response.message}", LogLevel.WARN)
+                            if (manual) makeToast("Nie udało się sprawdzić aktualizacji")
                         }
                     }
                     _isCheckingUpdate.value = false

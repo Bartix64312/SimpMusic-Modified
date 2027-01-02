@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Icon
@@ -26,9 +28,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import com.maxrave.simpmusic.Platform
 import com.maxrave.simpmusic.expect.ui.DiscordWebView
 import com.maxrave.simpmusic.expect.ui.rememberWebViewState
 import com.maxrave.simpmusic.extension.getStringBlocking
+import com.maxrave.simpmusic.getPlatform
 import com.maxrave.simpmusic.ui.component.DevLogInBottomSheet
 import com.maxrave.simpmusic.ui.component.DevLogInType
 import com.maxrave.simpmusic.ui.component.RippleIconButton
@@ -99,6 +103,25 @@ fun DiscordLoginScreen(
                 viewModel.saveDiscordToken(token)
                 viewModel.makeToast(getStringBlocking(Res.string.login_success))
                 navController.navigateUp()
+            }
+        }
+        if (getPlatform() == Platform.Desktop && !devLoginSheet) {
+            Button(
+                onClick = { devLoginSheet = true },
+                colors =
+                    ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFF4081),
+                        contentColor = Color.White,
+                    ),
+                modifier =
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = innerPadding.calculateBottomPadding() + 48.dp),
+            ) {
+                Text(
+                    text = "Wklej token Discord ręcznie",
+                    style = typo().labelMedium,
+                )
             }
         }
         TopAppBar(

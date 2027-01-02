@@ -1182,10 +1182,18 @@ fun QueueBottomSheet(
                                 .fillMaxWidth()
                                 .padding(10.dp),
                     )
+                    val queueSummary = remember(queue) { formatQueueSummary(queue) }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = stringResource(Res.string.queue),
+                            text =
+                                if (queueSummary.isNotEmpty()) {
+                                    "${stringResource(Res.string.queue)} ($queueSummary)"
+                                } else {
+                                    stringResource(Res.string.queue)
+                                },
                             style = typo().titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier =
                                 Modifier
                                     .padding(start = 20.dp, end = 8.dp)
